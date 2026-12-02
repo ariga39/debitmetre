@@ -497,6 +497,10 @@ async fn accepted_streaming_response_is_forwarded_unchanged_and_records_known_us
         "timestamp is a UTC RFC3339 string"
     );
     assert_eq!(record["machine_id"], "machine-a");
+    assert_eq!(
+        record["account_hash"],
+        "73f358e6a99bccc6cfbf76ea55b98146dc2800d138fd5b9fb9b2d2512824c0f6"
+    );
     assert_eq!(record["operation"], "response");
     assert_eq!(record["upstream_status"], 200);
     assert_eq!(record["outcome"], "completed");
@@ -656,6 +660,7 @@ async fn accepted_request_without_declared_effort_records_absent_and_meters_unch
     );
 
     let record = wait_for_jsonl_record(&usage_file).await;
+    assert_eq!(record.get("account_hash"), Some(&serde_json::Value::Null));
     assert!(
         record.get("reasoning_effort").is_some(),
         "the record carries the annotation field"

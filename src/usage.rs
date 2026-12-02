@@ -119,6 +119,7 @@ pub(crate) struct AuditRecord {
     pub(crate) event_id: String,
     pub(crate) timestamp: String,
     pub(crate) machine_id: String,
+    pub(crate) account_hash: Option<String>,
     pub(crate) operation: Operation,
     pub(crate) upstream_status: Option<u16>,
     pub(crate) outcome: Outcome,
@@ -138,13 +139,18 @@ impl AuditRecord {
     /// Start a record for an accepted request with the gateway-generated
     /// identity and timestamp anchored to the moment the record is produced
     /// (end of the request lifecycle). Callers fill in the terminal fields.
-    pub(crate) fn new(machine_id: String, operation: Operation) -> Self {
+    pub(crate) fn new(
+        machine_id: String,
+        operation: Operation,
+        account_hash: Option<String>,
+    ) -> Self {
         AuditRecord {
             schema_version: SCHEMA_VERSION,
             kind: KIND.to_string(),
             event_id: Uuid::new_v4().to_string(),
             timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             machine_id,
+            account_hash,
             operation,
             upstream_status: None,
             outcome: Outcome::Completed,

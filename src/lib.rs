@@ -293,6 +293,16 @@ async fn route_v1(gateway: Gateway, req: Request<Body>) -> Response {
     }
 
     let connection_nominated = connection_nominated_headers(req.headers());
+    let mut account_ids = req.headers().get_all("chatgpt-account-id").iter();
+    let account_hash = account_ids
+        .next()
+        .filter(|id| {
+            meter
+                && !connection_nominated.contains("chatgpt-account-id")
+                && account_ids.next().is_none()
+                && !id.as_bytes().is_empty()
+        })
+        .map(|id| digest_hex(id.as_bytes()));
 
     let mut builder = gateway.client.request(method.clone(), parsed);
     for (name, value) in req.headers().iter() {
@@ -428,6 +438,7 @@ async fn route_v1(gateway: Gateway, req: Request<Body>) -> Response {
                     record_audit(
                         &audit,
                         &machine_id,
+                        account_hash,
                         operation,
                         status_u16,
                         is_success,
@@ -451,7 +462,7 @@ async fn route_v1(gateway: Gateway, req: Request<Body>) -> Response {
         }
         Err(_) => {
             if let Some(operation) = operation {
-                let mut record = AuditRecord::new(machine_id.to_string(), operation);
+                let mut record = AuditRecord::new(machine_id.to_string(), operation, account_hash);
                 record.upstream_status = None;
                 record.outcome = Outcome::TransportError;
                 // The declared effort is attached whenever the request body was
@@ -485,6 +496,7 @@ async fn route_v1(gateway: Gateway, req: Request<Body>) -> Response {
 fn record_audit(
     audit: &usage::AuditWriter,
     machine_id: &str,
+    account_hash: Option<String>,
     operation: Operation,
     upstream_status: u16,
     is_success: bool,
@@ -492,7 +504,7 @@ fn record_audit(
     parser: &StreamUsageParser,
     reasoning_effort: Option<String>,
 ) {
-    let mut record = AuditRecord::new(machine_id.to_string(), operation);
+    let mut record = AuditRecord::new(machine_id.to_string(), operation, account_hash);
     record.upstream_status = Some(upstream_status);
     record.reasoning_effort = reasoning_effort;
     record.outcome = if !is_success {
