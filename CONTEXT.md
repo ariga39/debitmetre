@@ -13,7 +13,9 @@ Behavioral specification and implementation details: see [docs/DESIGN.md](docs/D
 
 **Request audit record**: a record in the ledger corresponding to the terminal state of one accepted request's full lifecycle, optionally carrying the usage observed for that request. At most one record per request.
 
-**Event id**: the unique identifier the gateway generates for each record; it is the only way records are correlated. Other identifiers, such as session or request headers, do not enter the ledger.
+**Event id** identifies a single request audit record. The gateway generates a fresh value for each record.
+
+**Account hash** groups requests that carried the same subscription account ID, including requests from different machines. The ledger stores the SHA-256 digest and excludes the raw account ID.
 
 **Outcome**: the terminal-state classification of a request's lifecycle — normal completion, abnormal completion, various failures, or abandonment by the caller.
 

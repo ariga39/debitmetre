@@ -20,7 +20,7 @@ already merged into DESIGN.md; only the key points and the superseded draft stat
 | OAuth | The gateway neither understands nor validates Authorization; pass through if present, still forward if absent; 401 decided by the upstream |
 | Token accounting | Deprecate `uncached = input − cached`; adopt mutually exclusive buckets + four-state accounting_quality; missing ≠ 0 |
 | Audit line count | Deprecate the narrow "one line per successful request" definition; each accepted request lifecycle attempts to produce at most one record containing an outcome and optional usage; compact gets its own line |
-| Privacy | Audit is allowlist-based: no session/request id, account id, OAuth, key, IP, body, raw headers, raw usage JSON; correlation only via event_id |
+| Privacy | The original draft excluded session/request IDs, account IDs, OAuth, keys, IPs, bodies, raw headers and raw usage JSON. It allowed correlation only via event_id. Issue #38 later added account-level grouping by digest. See [the current audit schema](DESIGN.md). |
 | Failure semantics | Startup fail-closed (exit if configuration/audit file unavailable); runtime fail-open (audit failures do not change proxy results); transport failure → safe 502 |
 | Cancellation | client_cancelled stops pumping to the upstream; terminal usage received before cancellation is recorded, no estimation |
 | Storage | Best-effort JSONL: crash may drop a trailing line, reader ignores unfinished lines; no fsync-per-record, rotation, SQLite |
