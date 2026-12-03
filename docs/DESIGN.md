@@ -135,6 +135,7 @@ Schema (canonical, allowlist-based):
 | `outcome` | `completed \| incomplete \| upstream_error \| transport_error \| upstream_interrupted \| client_cancelled` |
 | `model` | `null \| string` |
 | `accounting_quality` | `complete \| partial \| inconsistent \| unavailable` |
+| `account_hash` | Lowercase hexadecimal SHA-256 of the forwarded `ChatGPT-Account-ID` header value bytes, without salt. Null unless a single nonempty value is forwarded. Older schema v1 records omit this field. |
 | `metering_error` | `null \| missing_usage \| malformed_usage \| event_too_large` |
 | `reasoning_effort` | `null \| string` — the caller-declared `reasoning.effort` verbatim; `null` when unobserved, never invented (issue #36) |
 | `usage` | `null` or object `{input_total, uncached, cache_read, cache_write, output_total, reasoning, total}`, each number may be null |
