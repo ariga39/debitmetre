@@ -17,7 +17,10 @@ pub mod config;
 pub mod summary;
 mod usage;
 
-use usage::{AccountingQuality, AuditRecord, Operation, Outcome, RequestEffort, StreamUsageParser};
+use usage::{
+    AccountingQuality, AuditLine, AuditRecord, Operation, Outcome, QuotaObservation, QuotaRecord,
+    RequestEffort, StreamUsageParser,
+};
 
 #[cfg(all(not(test), target_os = "linux"))]
 #[global_allocator]
@@ -377,7 +380,12 @@ async fn route_v1(gateway: Gateway, req: Request<Body>) -> Response {
                 // frames as SSE is extracted as complete JSON (see
                 // `usage::StreamUsageParser`). Other provider paths are pumped
                 // unchanged and lifecycle-logged without metering.
-                let mut parser = meter.then(|| StreamUsageParser::new(header_model));
+                let header_quota = if meter {
+                    QuotaObservation::from_headers(upstream.headers())
+                } else {
+                    QuotaObservation::default()
+                };
+                let mut parser = meter.then(|| StreamUsageParser::new(header_model, header_quota));
                 let mut outcome = Outcome::Completed;
                 let mut stream = upstream.bytes_stream();
                 // The response body is wrapped in `DropNotifyStream`, so this
@@ -474,7 +482,7 @@ async fn route_v1(gateway: Gateway, req: Request<Body>) -> Response {
                     observer.finish();
                     observer.effort()
                 });
-                gateway.audit.try_record(record);
+                gateway.audit.try_record(AuditLine::Request(record));
             }
             tracing::error!(
                 event = "upstream_transport_error",
@@ -504,7 +512,7 @@ fn record_audit(
     parser: &StreamUsageParser,
     reasoning_effort: Option<String>,
 ) {
-    let mut record = AuditRecord::new(machine_id.to_string(), operation, account_hash);
+    let mut record = AuditRecord::new(machine_id.to_string(), operation, account_hash.clone());
     record.upstream_status = Some(upstream_status);
     record.reasoning_effort = reasoning_effort;
     record.outcome = if !is_success {
@@ -518,8 +526,9 @@ fn record_audit(
     } else {
         outcome
     };
+    let result = parser.finish();
+    let quota_evidence = result.quota;
     if is_success {
-        let result = parser.finish();
         record.model = result.model;
         record.usage = result.usage;
         record.accounting_quality = result.quality;
@@ -540,7 +549,23 @@ fn record_audit(
         record.accounting_quality = AccountingQuality::Unavailable;
         record.metering_error = None;
     }
-    audit.try_record(record);
+    let request_event_id = record.event_id.clone();
+    audit.try_record(AuditLine::Request(record));
+    // A separate allowlisted observation carries only genuinely observed weekly
+    // quota evidence. It is linked to the request record above and never alters
+    // the request's token accounting (DESIGN.md §5.1).
+    let weekly_observed_at = quota_evidence.weekly_observed_at();
+    if let Some(weekly) = quota_evidence.weekly {
+        let mut quota = QuotaRecord::new(
+            machine_id.to_string(),
+            account_hash,
+            request_event_id,
+            weekly_observed_at,
+            weekly,
+        );
+        quota.credits = quota_evidence.credits;
+        audit.try_record(AuditLine::Quota(quota));
+    }
 }
 
 /// Mirrors a forwarded request body for the single declared reasoning-effort

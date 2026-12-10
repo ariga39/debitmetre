@@ -15,7 +15,19 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
+use serde::Deserialize;
+
 use crate::usage::{AuditRecord, Usage, KIND, SCHEMA_VERSION};
+
+/// Minimal line header used to distinguish canonical request records from the
+/// other allowlisted audit kinds (such as `kind=quota`) before trying to read
+/// request-only fields. Unknown kinds are known records and are skipped
+/// silently; they are not malformed request lines.
+#[derive(Deserialize)]
+struct LineHeader {
+    schema_version: u8,
+    kind: String,
+}
 
 /// Aggregation key: stable machine id plus the recorded model. A record whose
 /// model is missing still forms a group under a `-` model label; a model is
@@ -124,28 +136,42 @@ fn read_usage_file(
         if let Some(stripped) = record.strip_suffix(b"\r") {
             record = stripped;
         }
-        match serde_json::from_slice::<AuditRecord>(record) {
-            // Only a valid canonical `kind=request` record (the schema version
-            // and kind the gateway actually writes) is a lifecycle; a line that
-            // serde-validates but carries a wrong version or kind is not
-            // canonical and contributes neither coverage nor token facts.
-            Ok(record) if record.schema_version == SCHEMA_VERSION && record.kind == KIND => {
-                // Every valid canonical record is one accepted lifecycle, with
-                // or without usage; a non-null usage object is metered.
-                coverage.accepted += 1;
-                if record.usage.is_some() {
-                    coverage.metered += 1;
-                }
-                if let Some(usage) = record.usage {
-                    let key = (record.machine_id, record.model);
-                    accumulate_usage(groups.entry(key).or_default(), &usage);
-                    // The declared-effort breakdown is an orthogonal view over
-                    // the same token facts (issue #36): a record that declared
-                    // no effort stays in the explicit `None` (unlabelled) row.
-                    accumulate_usage(
-                        effort_groups.entry(record.reasoning_effort).or_default(),
-                        &usage,
-                    );
+        // Read the small line header first: a canonical request record is the
+        // only kind with request-only fields. Other allowlisted kinds (for
+        // example `kind=quota`, or records written by a different schema
+        // version) are known records and are skipped silently.
+        match serde_json::from_slice::<LineHeader>(record) {
+            Ok(header) if header.schema_version == SCHEMA_VERSION && header.kind == KIND => {
+                match serde_json::from_slice::<AuditRecord>(record) {
+                    Ok(record) => {
+                        // Every valid canonical request record is one accepted
+                        // lifecycle, with or without usage; a non-null usage
+                        // object is metered.
+                        coverage.accepted += 1;
+                        if record.usage.is_some() {
+                            coverage.metered += 1;
+                        }
+                        if let Some(usage) = record.usage {
+                            let key = (record.machine_id, record.model);
+                            accumulate_usage(groups.entry(key).or_default(), &usage);
+                            // The declared-effort breakdown is an orthogonal view
+                            // over the same token facts (issue #36): a record that
+                            // declared no effort stays in the explicit `None`
+                            // (unlabelled) row.
+                            accumulate_usage(
+                                effort_groups.entry(record.reasoning_effort).or_default(),
+                                &usage,
+                            );
+                        }
+                    }
+                    Err(_) if terminated => warnings.unparseable += 1,
+                    Err(_) => {
+                        // A crash can leave a trailing unfinished line
+                        // (DESIGN.md §7).
+                        if !record.iter().all(u8::is_ascii_whitespace) {
+                            warnings.partial_tail = true;
+                        }
+                    }
                 }
             }
             Ok(_) => {}

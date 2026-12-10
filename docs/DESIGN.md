@@ -113,6 +113,8 @@ Request headers follow an explicit stripping policy that prioritizes compatibili
 ## 5. Audit (canonical request audit)
 
 At the end of its lifecycle, each accepted request **attempts to produce at most one** `kind=request` record.
+A metered request that observes upstream weekly quota evidence also attempts at most one separate
+`kind=quota` snapshot linked to that request (§5.1); it never alters the request record.
 compact is an independent HTTP request and produces its own audit line (same schema,
 `operation=compaction`); it is not merged into the `/responses` requests before or after it.
 
@@ -164,7 +166,38 @@ The gateway generates a unique `event_id` for each record. The stable `account_h
 requests carrying the same account ID across time and machines. A reader who knows an account ID can
 compute its digest and identify matching records.
 
-### 5.1 Summary (local audit read)
+### 5.1 Quota observation record (`kind=quota`)
+
+A metered request that observes an upstream weekly quota window also attempts to produce **at most one**
+separate `kind=quota` record linked to its `kind=request` record. The quota record is a point-in-time
+snapshot and is never packed into request usage, token totals, coverage, or `kind=request`.
+
+Evidence comes only from the official Codex protocol: the default `x-codex-primary-*` /
+`x-codex-secondary-*` response headers and `codex.rate_limits` SSE events. The weekly window is the one
+whose `window_minutes` is approximately `10080`; a 5-hour-only window is not weekly evidence. For SSE,
+only the default `codex` pool is accepted (`metered_limit_name` / `limit_name` absent or `codex`), so an
+additional model-specific pool cannot overwrite the subscription weekly state. Later evidence supersedes
+earlier evidence only for the fields it actually reports; absent fields stay `null`.
+
+| Field | Type / enum |
+|---|---|
+| `schema_version` | Required, fixed `1` |
+| `kind` | Required, fixed `quota` |
+| `event_id` | Random, globally unique observation id |
+| `request_event_id` | The linked `kind=request` record's `event_id` |
+| `timestamp` | UTC RFC3339 observation time: when the weekly evidence was received (response headers or the SSE event's transport chunk), not when the request lifecycle ended |
+| `machine_id` | Stable identifier derived from the key mapping |
+| `account_hash` | Same digest semantics as the request record; may be `null` |
+| `weekly` | `null` or object `{used_percent, window_minutes, reset_at}`; `used_percent` is stored as reported and may exceed `100`, `reset_at` is upstream Unix seconds or `null` |
+| `credits` | `null` or object `{has_credits, unlimited, balance}`; the booleans are availability evidence, and `balance` is a bounded finite number or `null` |
+
+The record is **snapshot-only**: it reports the state observed at `timestamp`, not a delta and not a charge.
+Repeated identical snapshots may appear. `has_credits`, `unlimited`, and `balance` never imply a per-request
+charge, and the gateway never infers a charge from the account balance. A missing or non-weekly window, a
+non-default pool, or malformed text produces no invented value; arbitrary balance text is discarded rather
+than stored. Weekly evidence from a non-2xx upstream response (for example a 429) is still recorded.
+
+### 5.2 Summary (local audit read)
 
 `debitmetre summary` reads the configured usage file and aggregates the recorded token facts by machine and
 model, reporting the overall metering coverage of accepted request lifecycles. It also presents the same
@@ -232,10 +265,10 @@ The exact command invocation is documented in [docs/OPERATIONS.md](OPERATIONS.md
 **Excluded (explicit non-goals)**
 
 Price/cost calculation, daily reports, SQLite/DB, UI, local-log importer, reconciliation,
-quota snapshot/dashboard, automatic failover, user/tenant/quota/concurrency control, and a metrics system.
+quota dashboard, automatic failover, user/tenant/quota/concurrency control, and a metrics system.
 All of the above are future independent outcomes and need a new design and issue before they enter.
-In particular, if a quota/rate-limit snapshot is added in the future, it must use a record with a separate kind
-and must not be packed into a `kind=request` usage line.
+The separate `kind=quota` snapshot (§5.1) is an audit observation only: it does not add quota control,
+a dashboard, or billing attribution, and it is never packed into a `kind=request` usage line.
 
 ## 10. TDD seams (pre-confirmed)
 
