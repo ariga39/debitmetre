@@ -9,7 +9,11 @@
 //! of Content-Type — and a supported terminal `response.completed` /
 //! `response.incomplete` is selected from the event-data JSON. A body that never
 //! framed as SSE is parsed as one complete JSON document. The bounded
-//! single-writer JSONL audit writer is adapted from `src/audit.rs` in
+//! A metered response can also yield at most one separate `kind=quota`
+//! snapshot of the upstream weekly quota window, linked to the request record.
+//! It is point-in-time evidence from the official headers / `codex.rate_limits`
+//! SSE protocol; it never alters request usage or infers a per-request charge.
+//! The bounded single-writer JSONL audit writer is adapted from `src/audit.rs` in
 //! [ariga39/orihsus] (MIT OR Apache-2.0, Copyright (c) 2026 Kagami) at revision
 //! `7285dd5c6a7ec5f1c0e521c6ee71f70e659d6220`; see THIRD-PARTY-NOTICES.md.
 //! orihsus's key-pool/retry/quota/product semantics are not imported. The
@@ -25,6 +29,8 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
+use axum::http::HeaderMap;
+use chrono::{DateTime, SecondsFormat, Utc};
 use eventsource_stream::{Event, Eventsource};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -35,11 +41,25 @@ use uuid::Uuid;
 /// (fail-open) instead of ever blocking the proxy.
 const AUDIT_QUEUE_CAPACITY: usize = 2048;
 
-/// `kind` is fixed by the canonical schema (DESIGN.md §5).
+/// `kind` is fixed by the canonical request schema (DESIGN.md §5).
 pub(crate) const KIND: &str = "request";
+
+/// `kind` of a separate upstream quota observation linked to a request
+/// (DESIGN.md §5.1). It is never packed into a `kind=request` usage line.
+pub(crate) const QUOTA_KIND: &str = "quota";
 
 /// `schema_version` is fixed by the canonical schema (DESIGN.md §5).
 pub(crate) const SCHEMA_VERSION: u8 = 1;
+
+/// The official Codex protocol identifies window durations by minutes. The
+/// weekly window is 7 days; the official client accepts an approximate match
+/// (95%..105%) when labelling a window, so the same tolerance is used here.
+const WEEKLY_WINDOW_MINUTES: i64 = 7 * 24 * 60;
+
+/// Bound for the optional credit balance evidence. The upstream reports a
+/// decimal amount, never free text; anything outside this finite range is
+/// discarded so arbitrary header content cannot enter the public audit.
+const MAX_CREDITS_BALANCE: f64 = 1_000_000_000.0;
 
 /// Static, sanitized one-shot warning printed to stderr on the first audit
 /// write failure. No path, machine, request, or credential detail is echoed.
@@ -148,7 +168,7 @@ impl AuditRecord {
             schema_version: SCHEMA_VERSION,
             kind: KIND.to_string(),
             event_id: Uuid::new_v4().to_string(),
-            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            timestamp: now_timestamp(),
             machine_id,
             account_hash,
             operation,
@@ -161,6 +181,300 @@ impl AuditRecord {
             usage: None,
         }
     }
+}
+
+fn now_timestamp() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// One weekly quota window exactly as observed upstream. `used_percent` may
+/// exceed 100 (the official protocol documents overage); it is never clamped or
+/// converted into a per-request charge. `reset_at` is the upstream Unix-second
+/// reset timestamp, or `null` when that field was absent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct WeeklyQuota {
+    pub(crate) used_percent: f64,
+    pub(crate) window_minutes: i64,
+    pub(crate) reset_at: Option<i64>,
+}
+
+/// Available subscription-credit evidence reported by the official protocol.
+/// `has_credits`/`unlimited` are availability booleans, not charges. `balance`
+/// is a bounded numeric amount; arbitrary text is never retained.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct CreditsQuota {
+    pub(crate) has_credits: bool,
+    pub(crate) unlimited: bool,
+    pub(crate) balance: Option<f64>,
+}
+
+/// In-memory evidence assembled from the upstream response headers and any
+/// `codex.rate_limits` SSE events in the mirrored body. Only a genuine weekly
+/// window (approx. 10080 minutes) makes this a quota observation; absent fields
+/// stay absent. `weekly_observed_at` is the time the weekly evidence itself was
+/// received, not the end of the request lifecycle.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct QuotaObservation {
+    pub(crate) weekly: Option<WeeklyQuota>,
+    pub(crate) credits: Option<CreditsQuota>,
+    weekly_observed_at: Option<String>,
+}
+
+impl QuotaObservation {
+    /// Parse the official default `x-codex-*` rate-limit header family. The
+    /// weekly window is the one whose `window-minutes` is approximately 10080;
+    /// a 5-hour-only header set therefore produces no weekly evidence.
+    pub(crate) fn from_headers(headers: &HeaderMap) -> Self {
+        let weekly = weekly_from_headers(headers);
+        // Credits describe the same observed snapshot as the weekly reading.
+        // A credits-only header set is not attached to a later weekly event.
+        let credits = if weekly.is_some() {
+            credits_from_headers(headers)
+        } else {
+            None
+        };
+        let weekly_observed_at = weekly.as_ref().map(|_| now_timestamp());
+        QuotaObservation {
+            weekly,
+            credits,
+            weekly_observed_at,
+        }
+    }
+
+    /// Later evidence replaces the retained weekly snapshot as a whole: its
+    /// timestamp and its optional credits. A sparse rolling event without a
+    /// weekly window does not erase an existing weekly reading, and credits from
+    /// a separate event are never attached to another event's weekly reading.
+    fn merge(&mut self, update: QuotaObservation) {
+        if let Some(weekly) = update.weekly {
+            self.weekly = Some(weekly);
+            self.weekly_observed_at = update.weekly_observed_at;
+            self.credits = update.credits;
+        }
+    }
+
+    /// The time the retained weekly evidence was received. No string is
+    /// allocated when there is no retained weekly observation.
+    pub(crate) fn weekly_observed_at(&self) -> Option<String> {
+        self.weekly_observed_at.clone()
+    }
+}
+
+/// One canonical `kind=quota` JSONL line (DESIGN.md §5.1). It is linked to the
+/// request record it was observed during by `request_event_id`, so consumers can
+/// join the quota state to metered usage without treating the balance as a
+/// per-request charge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct QuotaRecord {
+    pub(crate) schema_version: u8,
+    pub(crate) kind: String,
+    pub(crate) event_id: String,
+    pub(crate) request_event_id: String,
+    pub(crate) timestamp: String,
+    pub(crate) machine_id: String,
+    pub(crate) account_hash: Option<String>,
+    pub(crate) weekly: Option<WeeklyQuota>,
+    pub(crate) credits: Option<CreditsQuota>,
+}
+
+impl QuotaRecord {
+    pub(crate) fn new(
+        machine_id: String,
+        account_hash: Option<String>,
+        request_event_id: String,
+        observed_at: Option<String>,
+        weekly: WeeklyQuota,
+    ) -> Self {
+        QuotaRecord {
+            schema_version: SCHEMA_VERSION,
+            kind: QUOTA_KIND.to_string(),
+            event_id: Uuid::new_v4().to_string(),
+            request_event_id,
+            timestamp: observed_at.unwrap_or_else(now_timestamp),
+            machine_id,
+            account_hash,
+            weekly: Some(weekly),
+            credits: None,
+        }
+    }
+}
+
+/// Canonical audit line: an untagged enum keeps both record kinds in the same
+/// bounded JSONL writer while preserving the exact existing line shape.
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub(crate) enum AuditLine {
+    Request(AuditRecord),
+    Quota(QuotaRecord),
+}
+
+fn is_weekly_window(window_minutes: i64) -> bool {
+    let minutes = window_minutes as f64;
+    let expected = WEEKLY_WINDOW_MINUTES as f64;
+    minutes >= expected * 0.95 && minutes <= expected * 1.05
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok()
+}
+
+fn header_f64(headers: &HeaderMap, name: &str) -> Option<f64> {
+    header_str(headers, name)?
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+}
+
+fn header_i64(headers: &HeaderMap, name: &str) -> Option<i64> {
+    header_str(headers, name)?.parse::<i64>().ok()
+}
+
+fn header_bool(headers: &HeaderMap, name: &str) -> Option<bool> {
+    let raw = header_str(headers, name)?;
+    if raw.eq_ignore_ascii_case("true") || raw == "1" {
+        Some(true)
+    } else if raw.eq_ignore_ascii_case("false") || raw == "0" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Read one `x-codex-<slot>-*` window. `used_percent` and `window_minutes` are
+/// both required to classify it as weekly; `reset_at` remains optional.
+fn window_from_headers(headers: &HeaderMap, slot: &str) -> Option<(f64, i64, Option<i64>)> {
+    let used_percent = header_f64(headers, &format!("x-codex-{slot}-used-percent"))?;
+    let window_minutes = header_i64(headers, &format!("x-codex-{slot}-window-minutes"))?;
+    let reset_at = header_i64(headers, &format!("x-codex-{slot}-reset-at"));
+    Some((used_percent, window_minutes, reset_at))
+}
+
+fn weekly_from_headers(headers: &HeaderMap) -> Option<WeeklyQuota> {
+    // The official account weekly window is normally `secondary`; inspect
+    // `primary` too because some plans expose only one (weekly) window.
+    for slot in ["secondary", "primary"] {
+        if let Some((used_percent, window_minutes, reset_at)) = window_from_headers(headers, slot) {
+            if is_weekly_window(window_minutes) {
+                return Some(WeeklyQuota {
+                    used_percent,
+                    window_minutes,
+                    reset_at,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// The upstream balance is a decimal amount. Only a short, finite, bounded
+/// numeric value is accepted; any arbitrary header text is discarded.
+fn parse_bounded_balance(raw: &str) -> Option<f64> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 32 {
+        return None;
+    }
+    let value = raw.parse::<f64>().ok()?;
+    bounded_balance(value)
+}
+
+fn bounded_balance(value: f64) -> Option<f64> {
+    (value.is_finite() && value.abs() <= MAX_CREDITS_BALANCE).then_some(value)
+}
+
+fn credits_from_headers(headers: &HeaderMap) -> Option<CreditsQuota> {
+    let has_credits = header_bool(headers, "x-codex-credits-has-credits")?;
+    let unlimited = header_bool(headers, "x-codex-credits-unlimited")?;
+    let balance = header_str(headers, "x-codex-credits-balance").and_then(parse_bounded_balance);
+    Some(CreditsQuota {
+        has_credits,
+        unlimited,
+        balance,
+    })
+}
+
+/// The official event names the metered limit pool. Only the default `codex`
+/// pool represents the subscription weekly state; an additional model-specific
+/// pool must never overwrite it. A missing name means the default pool, as in
+/// the official client parser.
+fn is_default_codex_pool(value: &serde_json::Value) -> bool {
+    let name = value
+        .get("metered_limit_name")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| value.get("limit_name").and_then(serde_json::Value::as_str));
+    match name {
+        None => true,
+        Some(name) => name.trim().to_ascii_lowercase().replace('-', "_") == "codex",
+    }
+}
+
+/// Parse the official `codex.rate_limits` SSE event. The event may report only
+/// one window; absent fields are not invented. `observed_at` is the chunk time
+/// at which the event completed, not the request finalization time; its string
+/// form is only allocated when weekly evidence is actually present.
+fn quota_event_from_value(
+    value: &serde_json::Value,
+    observed_at: DateTime<Utc>,
+) -> Option<QuotaObservation> {
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("codex.rate_limits") {
+        return None;
+    }
+    if !is_default_codex_pool(value) {
+        return None;
+    }
+    let weekly = value
+        .get("rate_limits")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|details| {
+            ["secondary", "primary"]
+                .into_iter()
+                .find_map(|slot| details.get(slot).and_then(weekly_from_event_window))
+        })?;
+    // Credits are retained only when this same event also carries the weekly
+    // reading they describe. A credits-only event never attaches to another
+    // event's weekly snapshot.
+    Some(QuotaObservation {
+        weekly: Some(weekly),
+        credits: value.get("credits").and_then(credits_from_event),
+        weekly_observed_at: Some(observed_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
+    })
+}
+
+fn weekly_from_event_window(value: &serde_json::Value) -> Option<WeeklyQuota> {
+    let used_percent = value
+        .get("used_percent")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|value| value.is_finite())?;
+    let window_minutes = value
+        .get("window_minutes")
+        .and_then(serde_json::Value::as_i64)?;
+    if !is_weekly_window(window_minutes) {
+        return None;
+    }
+    let reset_at = value.get("reset_at").and_then(serde_json::Value::as_i64);
+    Some(WeeklyQuota {
+        used_percent,
+        window_minutes,
+        reset_at,
+    })
+}
+
+fn credits_from_event(value: &serde_json::Value) -> Option<CreditsQuota> {
+    let has_credits = value
+        .get("has_credits")
+        .and_then(serde_json::Value::as_bool)?;
+    let unlimited = value
+        .get("unlimited")
+        .and_then(serde_json::Value::as_bool)?;
+    let balance = value.get("balance").and_then(|balance| match balance {
+        serde_json::Value::String(raw) => parse_bounded_balance(raw),
+        serde_json::Value::Number(number) => number.as_f64().and_then(bounded_balance),
+        _ => None,
+    });
+    Some(CreditsQuota {
+        has_credits,
+        unlimited,
+        balance,
+    })
 }
 
 /// Shared observation of the caller's request body for the single declared
@@ -291,6 +605,7 @@ pub(crate) struct AuditResult {
     pub(crate) usage: Option<Usage>,
     pub(crate) quality: AccountingQuality,
     pub(crate) metering_error: Option<MeteringError>,
+    pub(crate) quota: QuotaObservation,
 }
 
 /// Terminal-state facts derived from one mirrored response body.
@@ -317,15 +632,22 @@ struct ParsedBody {
 /// (memory is not optimized before measurement).
 pub(crate) struct StreamUsageParser {
     header_model: Option<String>,
+    header_quota: QuotaObservation,
     mirror: Vec<u8>,
+    /// Cumulative mirror length and arrival time after each forwarded chunk.
+    /// Used only at finalization to timestamp an SSE quota event when its bytes
+    /// actually arrived, even if the request finishes much later.
+    chunk_times: Vec<(usize, DateTime<Utc>)>,
     parsed: Option<ParsedBody>,
 }
 
 impl StreamUsageParser {
-    pub(crate) fn new(header_model: Option<String>) -> Self {
+    pub(crate) fn new(header_model: Option<String>, header_quota: QuotaObservation) -> Self {
         StreamUsageParser {
             header_model,
+            header_quota,
             mirror: Vec::new(),
+            chunk_times: Vec::new(),
             parsed: None,
         }
     }
@@ -333,12 +655,21 @@ impl StreamUsageParser {
     /// Mirror one forwarded chunk; the pump keeps forwarding bytes unchanged.
     pub(crate) fn push(&mut self, chunk: &[u8]) {
         self.mirror.extend_from_slice(chunk);
+        if !chunk.is_empty() {
+            self.chunk_times.push((self.mirror.len(), Utc::now()));
+        }
     }
 
     /// Parse the mirrored body once the lifecycle reaches its terminal state.
     pub(crate) async fn finalize(&mut self) {
         if self.parsed.is_none() {
-            let parsed = parse_mirror(&self.mirror, &self.header_model).await;
+            let parsed = parse_mirror(
+                &self.mirror,
+                &self.header_model,
+                self.header_quota.clone(),
+                &self.chunk_times,
+            )
+            .await;
             self.parsed = Some(parsed);
         }
     }
@@ -368,37 +699,72 @@ impl StreamUsageParser {
     }
 }
 
+/// Replay the mirrored body as the original transport chunks, each with its
+/// arrival time. `chunk_times` holds the cumulative end offset of every
+/// non-empty forwarded chunk.
+fn chunk_slices<'a>(
+    mirror: &'a [u8],
+    chunk_times: &'a [(usize, DateTime<Utc>)],
+) -> impl Iterator<Item = (&'a [u8], DateTime<Utc>)> + 'a {
+    let mut start = 0usize;
+    chunk_times.iter().map(move |(end, timestamp)| {
+        let chunk = &mirror[start..*end];
+        start = *end;
+        (chunk, *timestamp)
+    })
+}
+
 /// Frame the whole mirror as SSE with `eventsource-stream` 0.2.3 and return
-/// every event it produced. The crate emits only events whose `data` field is
-/// non-empty (an event with empty data is dropped at dispatch), so a
-/// non-streaming JSON body — including one with blank-line whitespace — yields
-/// no events here, which is how a terminal-less SSE EOF is told apart from a
-/// completed non-SSE body.
-async fn sse_events(mirror: &[u8]) -> Vec<Event> {
-    let stream = futures_util::stream::iter(std::iter::once(
-        Ok::<&[u8], std::convert::Infallible>(mirror),
-    ));
+/// every event with the arrival time of the last transport chunk consumed to
+/// produce it. The crate emits only events whose `data` field is non-empty (an
+/// event with empty data is dropped at dispatch), so a non-streaming JSON body —
+/// including one with blank-line whitespace — yields no events here, which is
+/// how a terminal-less SSE EOF is told apart from a completed non-SSE body.
+async fn sse_events(
+    mirror: &[u8],
+    chunk_times: &[(usize, DateTime<Utc>)],
+) -> Vec<(Event, DateTime<Utc>)> {
+    let last_chunk_time = std::sync::Mutex::new(None::<DateTime<Utc>>);
+    let stream =
+        futures_util::stream::iter(chunk_slices(mirror, chunk_times).map(|(chunk, timestamp)| {
+            *last_chunk_time.lock().unwrap() = Some(timestamp);
+            Ok::<&[u8], std::convert::Infallible>(chunk)
+        }));
     let mut eventsource = stream.eventsource();
     let mut events = Vec::new();
     while let Some(event) = eventsource.next().await {
         let Ok(event) = event else { break };
-        events.push(event);
+        if let Some(timestamp) = *last_chunk_time.lock().unwrap() {
+            events.push((event, timestamp));
+        }
     }
     events
 }
 
-async fn parse_mirror(mirror: &[u8], header_model: &Option<String>) -> ParsedBody {
+async fn parse_mirror(
+    mirror: &[u8],
+    header_model: &Option<String>,
+    header_quota: QuotaObservation,
+    chunk_times: &[(usize, DateTime<Utc>)],
+) -> ParsedBody {
     let mut terminal_seen = false;
     let mut terminal_incomplete = false;
     let mut body_model: Option<String> = None;
     let mut usage: Option<(Usage, AccountingQuality)> = None;
     let mut usage_malformed = false;
+    let mut quota = header_quota;
 
-    let events = sse_events(mirror).await;
-    for event in &events {
+    let events = sse_events(mirror, chunk_times).await;
+    for (event, observed_at) in &events {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.data) else {
             continue;
         };
+        // Quota evidence is independent of the terminal event: a
+        // `codex.rate_limits` event may appear anywhere in the stream. The
+        // timestamp is the arrival time of the chunk that completed it.
+        if let Some(update) = quota_event_from_value(&value, *observed_at) {
+            quota.merge(update);
+        }
         let Some(kind) = value.get("type").and_then(serde_json::Value::as_str) else {
             continue;
         };
@@ -441,6 +807,7 @@ async fn parse_mirror(mirror: &[u8], header_model: &Option<String>) -> ParsedBod
                     None if usage_malformed => Some(MeteringError::MalformedUsage),
                     None => Some(MeteringError::MissingUsage),
                 },
+                quota,
             },
             terminal_seen: true,
             incomplete: terminal_incomplete,
@@ -457,6 +824,7 @@ async fn parse_mirror(mirror: &[u8], header_model: &Option<String>) -> ParsedBod
                 model: header_model.clone(),
                 quality: AccountingQuality::Unavailable,
                 metering_error: Some(MeteringError::MissingUsage),
+                quota,
                 ..AuditResult::default()
             },
             terminal_seen: false,
@@ -465,8 +833,10 @@ async fn parse_mirror(mirror: &[u8], header_model: &Option<String>) -> ParsedBod
     }
 
     // No SSE data event was observed: the body never framed as SSE, so it is
-    // read as one complete non-streaming JSON document.
-    let (audit, incomplete) = parse_json_body(mirror, header_model);
+    // read as one complete non-streaming JSON document. Quota evidence came from
+    // the response headers only.
+    let (mut audit, incomplete) = parse_json_body(mirror, header_model);
+    audit.quota = quota;
     ParsedBody {
         audit,
         terminal_seen: true,
@@ -510,6 +880,7 @@ fn parse_json_body(mirror: &[u8], header_model: &Option<String>) -> (AuditResult
                 usage: Some(usage),
                 quality,
                 metering_error: None,
+                ..AuditResult::default()
             }
         }
         Some(_) => AuditResult {
@@ -654,7 +1025,7 @@ fn canonicalize(raw: RawUsage) -> (Usage, AccountingQuality) {
 /// (runtime fail-open) without affecting the proxy. Dropping the writer
 /// detaches the thread best-effort, so a stuck filesystem never hangs shutdown.
 pub(crate) struct AuditWriter {
-    tx: Option<SyncSender<Box<AuditRecord>>>,
+    tx: Option<SyncSender<Box<AuditLine>>>,
     drop_warned: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -673,7 +1044,7 @@ impl AuditWriter {
 
     /// Offer a record to the writer. Never blocks; a full or gone writer drops
     /// the record and warns once (fail-open).
-    pub(crate) fn try_record(&self, record: AuditRecord) {
+    pub(crate) fn try_record(&self, record: AuditLine) {
         let Some(tx) = &self.tx else {
             warn_once(&self.drop_warned, AUDIT_DROPPED);
             return;
@@ -713,7 +1084,7 @@ fn spawn(file: std::fs::File) -> AuditWriter {
 
 fn write_loop(
     mut file: std::fs::File,
-    rx: Receiver<Box<AuditRecord>>,
+    rx: Receiver<Box<AuditLine>>,
     write_warned: Arc<AtomicBool>,
 ) {
     while let Ok(record) = rx.recv() {

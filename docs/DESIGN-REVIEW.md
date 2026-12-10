@@ -25,7 +25,7 @@ already merged into DESIGN.md; only the key points and the superseded draft stat
 | Cancellation | client_cancelled stops pumping to the upstream; terminal usage received before cancellation is recorded, no estimation |
 | Storage | Best-effort JSONL: crash may drop a trailing line, reader ignores unfinished lines; no fsync-per-record, rotation, SQLite |
 | Performance boundary | Keep only correctness constraints (SSE correctness, opaque streaming, bounded parse buffers and audit queue); body budget/MemoryMax/stream slots/benchmark metrics deferred to measurement-driven future work |
-| quota | rate-limit/quota snapshot is not part of the gateway MVP; if added in the future it must be a separate kind |
+| quota | Quota control/dashboard remain out of MVP; issue #41 adds a separate allowlisted `kind=quota` snapshot linked to a request, never packed into request usage |
 | Dedup | MVP does no retry dedup — Codex retries are real upstream usage, dedup by request id would undercount; event_id only for import idempotency |
 | TDD seams | HTTP seam / audit seam / startup seam: three public observation points pre-confirmed; fake upstream is a test adapter |
 
@@ -35,9 +35,10 @@ already merged into DESIGN.md; only the key points and the superseded draft stat
 2. `X-Meter-Device` client self-reported machine identity → replaced by server-side key mapping.
 3. The `uncached_input = input_tokens − cached_tokens` accounting basis → replaced by mutually exclusive buckets.
 4. The single merged audit-line assumption of "one line per successful request" → changed to the per-request lifecycle record model.
-5. The research suggestions of global body budget, MemoryMax/stream slots sizing, quota snapshot,
+5. The research suggestions of global body budget, MemoryMax/stream slots sizing,
    daily reports/reconciliation → conflict with "no premature performance design" and the MVP scope,
    moved entirely into future work; the research document has been annotated with the authority boundary note.
+   The passive quota snapshot later entered as a separate `kind=quota` observation (#41), not as request usage.
 
 ## Remaining manual PoC questions
 

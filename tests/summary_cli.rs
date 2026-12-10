@@ -13,11 +13,13 @@ const TEST_METER_KEY_DIGEST: &str =
 
 fn write_config(dir: &tempfile::TempDir, usage_file: &Path) -> PathBuf {
     let path = dir.path().join("config.toml");
+    // Forward slashes are a valid TOML path on the platforms this test runs on
+    // and avoid Windows `\U...` being parsed as a TOML unicode escape.
+    let usage_file = usage_file.display().to_string().replace('\\', "/");
     std::fs::write(
         &path,
         format!(
-            "listen = \"127.0.0.1:8787\"\nusage_file = \"{}\"\n\n[machine_keys]\n\"{TEST_METER_KEY_DIGEST}\" = \"machine-a\"\n",
-            usage_file.display()
+            "listen = \"127.0.0.1:8787\"\nusage_file = \"{usage_file}\"\n\n[machine_keys]\n\"{TEST_METER_KEY_DIGEST}\" = \"machine-a\"\n"
         ),
     )
     .expect("write synthetic config");
@@ -78,6 +80,21 @@ fn record(
         reasoning,
         total,
         None,
+    )
+}
+
+/// One canonical `kind=quota` observation line (issue #41): a separate,
+/// allowlisted record linked to a request. The summary reads token facts from
+/// `kind=request` lines only, so this must be ignored without a warning and
+/// never affect coverage or token totals.
+fn quota_record(
+    event_id: &str,
+    request_event_id: &str,
+    used_percent: &str,
+    reset_at: &str,
+) -> String {
+    format!(
+        "{{\"schema_version\":1,\"kind\":\"quota\",\"event_id\":\"{event_id}\",\"request_event_id\":\"{request_event_id}\",\"timestamp\":\"2026-08-23T10:00:00Z\",\"machine_id\":\"machine-a\",\"account_hash\":null,\"weekly\":{{\"used_percent\":{used_percent},\"window_minutes\":10080,\"reset_at\":{reset_at}}},\"credits\":null}}"
     )
 }
 
@@ -328,6 +345,38 @@ fn non_canonical_records_do_not_enter_coverage_or_token_totals() {
     assert!(
         !stdout.contains("machine-bad"),
         "non-canonical records create no token group"
+    );
+    assert!(
+        !stderr.contains("unfinished trailing line"),
+        "no coverage warnings expected, got: {stderr}"
+    );
+}
+
+/// The usage file now mixes old request records (written before
+/// `account_hash`/`reasoning_effort` existed) with the new `kind=quota`
+/// observation lines. The quota lines are not request lifecycles: they must be
+/// ignored silently, leaving the base fixture's token rows and coverage exactly
+/// unchanged.
+#[test]
+fn quota_observations_are_ignored_without_warnings_or_token_effects() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let usage_file = dir.path().join("usage.jsonl");
+    let mut contents = base_fixture();
+    contents.push_str(&quota_record("evt-quota-1", "evt-a1", "100", "1765500000"));
+    contents.push('\n');
+    // A quota line with genuinely absent reset evidence must also be ignored,
+    // never coerced into a request lifecycle or a token group.
+    contents.push_str(&quota_record("evt-quota-2", "evt-a2", "40", "null"));
+    contents.push('\n');
+    std::fs::write(&usage_file, contents).expect("write synthetic usage file");
+    let config_path = write_config(&dir, &usage_file);
+
+    let (status, stdout, stderr) = run_summary(&config_path);
+    assert!(status.success(), "summary exits zero, stderr: {stderr}");
+    assert_eq!(stdout, EXPECTED_BASE_STDOUT);
+    assert!(
+        !stderr.contains("unparseable"),
+        "quota observations are known records, not malformed requests: {stderr}"
     );
     assert!(
         !stderr.contains("unfinished trailing line"),

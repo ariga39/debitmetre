@@ -13,7 +13,9 @@ Behavioral specification and implementation details: see [docs/DESIGN.md](docs/D
 
 **Request audit record**: a record in the ledger corresponding to the terminal state of one accepted request's full lifecycle, optionally carrying the usage observed for that request. At most one record per request.
 
-**Event id** identifies a single request audit record. The gateway generates a fresh value for each record.
+**Event id** identifies a single audit record. The gateway generates a fresh value for each record.
+
+**Quota observation**: a separate `kind=quota` audit record that snapshots the upstream weekly quota window and available-credit evidence observed during a metered request, linked to that request's event id. It is point-in-time evidence, not a per-request charge, billing attribution, or quota control.
 
 **Account hash** groups requests that carried the same subscription account ID, including requests from different machines. The ledger stores the SHA-256 digest and excludes the raw account ID.
 

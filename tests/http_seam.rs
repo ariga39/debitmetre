@@ -48,20 +48,110 @@ fn read_jsonl(path: &std::path::Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Poll the JSONL usage file until the background writer has flushed a record.
-async fn wait_for_jsonl_record(path: &std::path::Path) -> serde_json::Value {
+/// Poll the JSONL usage file until the background writer has flushed at least
+/// `expected` records.
+async fn wait_for_jsonl_records(path: &std::path::Path, expected: usize) -> Vec<serde_json::Value> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(record) = read_jsonl(path).into_iter().next() {
-            return record;
+        let records = read_jsonl(path);
+        if records.len() >= expected {
+            return records;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for a JSONL record in {}",
-            path.display()
+            "timed out waiting for {expected} JSONL records in {}; saw {}",
+            path.display(),
+            records.len()
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Poll the JSONL usage file until the background writer has flushed a record.
+async fn wait_for_jsonl_record(path: &std::path::Path) -> serde_json::Value {
+    wait_for_jsonl_records(path, 1)
+        .await
+        .into_iter()
+        .next()
+        .expect("one JSONL record")
+}
+
+/// A synthetic `codex.rate_limits` SSE event as emitted by the official Codex
+/// protocol. `rate_limits.secondary` is the weekly window
+/// (`window_minutes = 10080`); `credits` carries the optional balance evidence.
+fn quota_sse_event(secondary_used_percent: &str, secondary_reset_at: &str) -> String {
+    format!(
+        "event: codex.rate_limits\ndata: {{\"type\":\"codex.rate_limits\",\"plan_type\":\"pro\",\"rate_limits\":{{\"primary\":{{\"used_percent\":12.5,\"window_minutes\":300,\"reset_at\":1765000000}},\"secondary\":{{\"used_percent\":{secondary_used_percent},\"window_minutes\":10080,\"reset_at\":{secondary_reset_at}}}}},\"credits\":{{\"has_credits\":true,\"unlimited\":false,\"balance\":\"3.25\"}}}}\n\n"
+    )
+}
+
+fn quota_sse_weekly_only(secondary_used_percent: &str, secondary_reset_at: &str) -> String {
+    let used_percent: f64 = secondary_used_percent
+        .parse()
+        .expect("synthetic used percent");
+    let reset_at: i64 = secondary_reset_at.parse().expect("synthetic reset time");
+    let event = serde_json::json!({
+        "type": "codex.rate_limits",
+        "rate_limits": {
+            "secondary": {
+                "used_percent": used_percent,
+                "window_minutes": 10080,
+                "reset_at": reset_at
+            }
+        }
+    });
+    format!("event: codex.rate_limits\ndata: {event}\n\n")
+}
+
+fn quota_sse_credits_only(balance: &str) -> String {
+    let event = serde_json::json!({
+        "type": "codex.rate_limits",
+        "credits": {
+            "has_credits": true,
+            "unlimited": false,
+            "balance": balance
+        }
+    });
+    format!("event: codex.rate_limits\ndata: {event}\n\n")
+}
+
+/// A synthetic terminal Responses SSE event whose body model is caller-supplied,
+/// so parallel requests can be correlated with their own quota observations.
+fn streaming_response_fixture(model: &str) -> String {
+    format!(
+        "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp-{model}\",\"model\":\"{model}\",\"usage\":{{\"input_tokens\":12,\"input_tokens_details\":{{\"cached_tokens\":4,\"cache_write_tokens\":2}},\"output_tokens\":5,\"output_tokens_details\":{{\"reasoning_tokens\":2}},\"total_tokens\":17}}}}}}\n\n"
+    )
+}
+
+/// Upstream that splits a default-pool `codex.rate_limits` event across
+/// transport chunks, follows it with an additional model-specific pool, then
+/// waits before the terminal event. This exercises SSE chunk framing, the
+/// default-pool identity rule, and the observation timestamp.
+async fn chunked_quota_upstream_handler() -> Response {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(4);
+    tokio::spawn(async move {
+        let default_event = quota_sse_event("100", "1765600000");
+        let event_bytes = default_event.as_bytes();
+        let split = event_bytes.len() / 2;
+        let _ = tx
+            .send(Ok(Bytes::from(event_bytes[..split].to_vec())))
+            .await;
+        let other_pool_event = "event: codex.rate_limits\ndata: {\"type\":\"codex.rate_limits\",\"metered_limit_name\":\"codex_other\",\"rate_limits\":{\"secondary\":{\"used_percent\":5,\"window_minutes\":10080,\"reset_at\":1765700000}}}\n\n";
+        let mut second_chunk = event_bytes[split..].to_vec();
+        second_chunk.extend_from_slice(other_pool_event.as_bytes());
+        let _ = tx.send(Ok(Bytes::from(second_chunk))).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let _ = tx
+            .send(Ok(Bytes::from(
+                STREAMING_RESPONSE_FIXTURE.as_bytes().to_vec(),
+            )))
+            .await;
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(ReceiverStream::new(rx)))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 #[derive(Clone, Default)]
@@ -529,6 +619,691 @@ async fn accepted_streaming_response_is_forwarded_unchanged_and_records_known_us
         assert!(
             !serialized.contains(forbidden),
             "usage record must never contain {forbidden:?} (privacy allowlist)"
+        );
+    }
+}
+
+/// The official Codex response-header rate-limit family carries the weekly
+/// window as `x-codex-secondary-*` (`window_minutes = 10080`), plus optional
+/// credit evidence. The gateway must record that observation as a separate
+/// linked `kind=quota` record, leaving the request record's token facts intact.
+#[tokio::test]
+async fn weekly_quota_headers_are_recorded_as_a_linked_quota_observation() {
+    let upstream = FakeUpstream::default();
+    let fake_app = Router::new()
+        .route("/responses", post(canned_upstream_handler))
+        .with_state(upstream.clone());
+    let upstream_url = spawn(fake_app).await;
+
+    upstream.queue.lock().unwrap().push(CannedResponse {
+        status: StatusCode::OK,
+        headers: vec![
+            ("content-type".to_string(), "text/event-stream".to_string()),
+            (
+                "x-codex-primary-used-percent".to_string(),
+                "42.5".to_string(),
+            ),
+            (
+                "x-codex-primary-window-minutes".to_string(),
+                "300".to_string(),
+            ),
+            (
+                "x-codex-primary-reset-at".to_string(),
+                "1765000000".to_string(),
+            ),
+            (
+                "x-codex-secondary-used-percent".to_string(),
+                "100".to_string(),
+            ),
+            (
+                "x-codex-secondary-window-minutes".to_string(),
+                "10080".to_string(),
+            ),
+            (
+                "x-codex-secondary-reset-at".to_string(),
+                "1765500000".to_string(),
+            ),
+            (
+                "x-codex-credits-has-credits".to_string(),
+                "true".to_string(),
+            ),
+            ("x-codex-credits-unlimited".to_string(), "false".to_string()),
+            ("x-codex-credits-balance".to_string(), "12.5".to_string()),
+        ],
+        body: STREAMING_RESPONSE_FIXTURE.as_bytes().to_vec(),
+    });
+
+    let usage_dir = tempfile::TempDir::new().unwrap();
+    let usage_file = usage_dir.path().join("usage.jsonl");
+    let machine_keys =
+        BTreeMap::from([(TEST_METER_KEY_DIGEST.to_string(), String::from("machine-a"))]);
+    let gateway = Gateway::for_tests(
+        reqwest::Url::parse(&upstream_url).expect("fake upstream url"),
+        machine_keys,
+        &usage_file,
+    );
+    let gateway_url = spawn(gateway.router()).await;
+
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .header("x-meter-key", "test-meter-key-machine-a")
+        .header("chatgpt-account-id", "synthetic-account-quota-01")
+        .body("opaque-request-body-42")
+        .send()
+        .await
+        .expect("caller reaches gateway");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .bytes()
+            .await
+            .expect("gateway response body")
+            .as_ref(),
+        STREAMING_RESPONSE_FIXTURE.as_bytes(),
+        "quota observation never changes the forwarded response bytes"
+    );
+
+    let records = wait_for_jsonl_records(&usage_file, 2).await;
+    assert_eq!(records.len(), 2, "one request record plus one quota record");
+    let request = records
+        .iter()
+        .find(|record| record["kind"] == "request")
+        .expect("request record");
+    let quota = records
+        .iter()
+        .find(|record| record["kind"] == "quota")
+        .expect("quota record");
+
+    // Existing request accounting is unchanged.
+    assert_eq!(request["usage"]["input_total"], 12);
+    assert_eq!(request["usage"]["uncached"], 6);
+    assert_eq!(request["usage"]["cache_read"], 4);
+    assert_eq!(request["usage"]["cache_write"], 2);
+    assert_eq!(request["usage"]["output_total"], 5);
+    assert_eq!(request["usage"]["reasoning"], 2);
+    assert_eq!(request["usage"]["total"], 17);
+
+    assert_eq!(quota["schema_version"], 1);
+    assert!(
+        quota["event_id"].as_str().is_some_and(|id| !id.is_empty()),
+        "the quota observation has its own record id"
+    );
+    assert_eq!(
+        quota["request_event_id"], request["event_id"],
+        "the quota observation is linked to the request record"
+    );
+    assert!(
+        quota["timestamp"]
+            .as_str()
+            .is_some_and(|ts| ts.ends_with('Z')),
+        "observation time is a UTC RFC3339 string"
+    );
+    assert_eq!(quota["machine_id"], "machine-a");
+    assert_eq!(quota["account_hash"], request["account_hash"]);
+    assert_eq!(quota["weekly"]["used_percent"], 100.0);
+    assert_eq!(quota["weekly"]["window_minutes"], 10080);
+    assert_eq!(quota["weekly"]["reset_at"], 1765500000);
+    assert_eq!(quota["credits"]["has_credits"], true);
+    assert_eq!(quota["credits"]["unlimited"], false);
+    assert_eq!(quota["credits"]["balance"], 12.5);
+    assert!(
+        quota.get("usage").is_none(),
+        "a quota observation carries no token usage and no per-request charge"
+    );
+
+    let serialized = serde_json::to_string(&quota).expect("quota record serializes");
+    for forbidden in [
+        "test-meter-key-machine-a",
+        "synthetic-account-quota-01",
+        "response.completed",
+        "opaque-request-body-42",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "quota record must never contain {forbidden:?} (privacy allowlist)"
+        );
+    }
+}
+
+/// The official `codex.rate_limits` SSE event is also accepted as evidence and
+/// supersedes an earlier header snapshot for the same request. The SSE event is
+/// forwarded unchanged.
+#[tokio::test]
+async fn codex_rate_limits_sse_updates_the_linked_quota_observation() {
+    let upstream = FakeUpstream::default();
+    let fake_app = Router::new()
+        .route("/responses", post(canned_upstream_handler))
+        .with_state(upstream.clone());
+    let upstream_url = spawn(fake_app).await;
+
+    let mut body = String::new();
+    body.push_str(&quota_sse_event("100", "1765600000"));
+    body.push_str(STREAMING_RESPONSE_FIXTURE);
+    upstream.queue.lock().unwrap().push(CannedResponse {
+        status: StatusCode::OK,
+        headers: vec![
+            ("content-type".to_string(), "text/event-stream".to_string()),
+            // An earlier header snapshot with a different weekly reading.
+            (
+                "x-codex-secondary-used-percent".to_string(),
+                "80".to_string(),
+            ),
+            (
+                "x-codex-secondary-window-minutes".to_string(),
+                "10080".to_string(),
+            ),
+            (
+                "x-codex-secondary-reset-at".to_string(),
+                "1765500000".to_string(),
+            ),
+        ],
+        body: body.as_bytes().to_vec(),
+    });
+
+    let usage_dir = tempfile::TempDir::new().unwrap();
+    let usage_file = usage_dir.path().join("usage.jsonl");
+    let machine_keys =
+        BTreeMap::from([(TEST_METER_KEY_DIGEST.to_string(), String::from("machine-a"))]);
+    let gateway = Gateway::for_tests(
+        reqwest::Url::parse(&upstream_url).expect("fake upstream url"),
+        machine_keys,
+        &usage_file,
+    );
+    let gateway_url = spawn(gateway.router()).await;
+
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .header("x-meter-key", "test-meter-key-machine-a")
+        .body("opaque-request-body-42")
+        .send()
+        .await
+        .expect("caller reaches gateway");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .bytes()
+            .await
+            .expect("gateway response body")
+            .as_ref(),
+        body.as_bytes(),
+        "the codex.rate_limits event is forwarded unchanged"
+    );
+
+    let records = wait_for_jsonl_records(&usage_file, 2).await;
+    let request = records
+        .iter()
+        .find(|record| record["kind"] == "request")
+        .expect("request record");
+    let quota = records
+        .iter()
+        .find(|record| record["kind"] == "quota")
+        .expect("quota record");
+    assert_eq!(quota["request_event_id"], request["event_id"]);
+    assert_eq!(quota["weekly"]["used_percent"], 100.0);
+    assert_eq!(quota["weekly"]["window_minutes"], 10080);
+    assert_eq!(quota["weekly"]["reset_at"], 1765600000);
+    assert_eq!(quota["credits"]["balance"], 3.25);
+}
+
+/// Credits are retained only when the same event also carries the weekly
+/// reading. Both event orders are covered: credits-only then weekly-only, and
+/// weekly-only then credits-only. Neither quota record may inherit the other
+/// event's balance.
+#[tokio::test]
+async fn credits_stay_with_the_weekly_event_they_were_observed_with() {
+    let upstream = FakeUpstream::default();
+    let fake_app = Router::new()
+        .route("/responses", post(canned_upstream_handler))
+        .with_state(upstream.clone());
+    let upstream_url = spawn(fake_app).await;
+
+    let credits_first_model = "synthetic-credits-first";
+    let mut credits_first = String::new();
+    credits_first.push_str(&quota_sse_credits_only("11.5"));
+    credits_first.push_str(&quota_sse_weekly_only("61", "1765810000"));
+    credits_first.push_str(&streaming_response_fixture(credits_first_model));
+    let credits_first_body = credits_first.into_bytes();
+    upstream.queue.lock().unwrap().push(CannedResponse {
+        status: StatusCode::OK,
+        headers: vec![("content-type".to_string(), "text/event-stream".to_string())],
+        body: credits_first_body.clone(),
+    });
+
+    let weekly_first_model = "synthetic-weekly-first";
+    let mut weekly_first = String::new();
+    weekly_first.push_str(&quota_sse_weekly_only("62", "1765820000"));
+    weekly_first.push_str(&quota_sse_credits_only("22.5"));
+    weekly_first.push_str(&streaming_response_fixture(weekly_first_model));
+    let weekly_first_body = weekly_first.into_bytes();
+    upstream.queue.lock().unwrap().push(CannedResponse {
+        status: StatusCode::OK,
+        headers: vec![("content-type".to_string(), "text/event-stream".to_string())],
+        body: weekly_first_body.clone(),
+    });
+
+    let usage_dir = tempfile::TempDir::new().unwrap();
+    let usage_file = usage_dir.path().join("usage.jsonl");
+    let machine_keys =
+        BTreeMap::from([(TEST_METER_KEY_DIGEST.to_string(), String::from("machine-a"))]);
+    let gateway = Gateway::for_tests(
+        reqwest::Url::parse(&upstream_url).expect("fake upstream url"),
+        machine_keys,
+        &usage_file,
+    );
+    let gateway_url = spawn(gateway.router()).await;
+    let client = reqwest::Client::new();
+
+    for expected_body in [credits_first_body, weekly_first_body] {
+        let response = client
+            .post(format!("{gateway_url}/v1/responses"))
+            .header("x-meter-key", "test-meter-key-machine-a")
+            .body("opaque-request-body-42")
+            .send()
+            .await
+            .expect("caller reaches gateway");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .bytes()
+                .await
+                .expect("gateway response body")
+                .as_ref(),
+            expected_body.as_slice(),
+            "quota events are forwarded unchanged"
+        );
+    }
+
+    let records = wait_for_jsonl_records(&usage_file, 4).await;
+    assert_eq!(
+        records.len(),
+        4,
+        "two request records and two quota records"
+    );
+    let requests: Vec<_> = records
+        .iter()
+        .filter(|record| record["kind"] == "request")
+        .collect();
+    let quotas: Vec<_> = records
+        .iter()
+        .filter(|record| record["kind"] == "quota")
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(quotas.len(), 2);
+
+    for (model, used_percent, reset_at) in [
+        (credits_first_model, 61.0, 1765810000),
+        (weekly_first_model, 62.0, 1765820000),
+    ] {
+        let request = requests
+            .iter()
+            .find(|record| record["model"] == model)
+            .expect("request with the model");
+        let quota = quotas
+            .iter()
+            .find(|record| record["request_event_id"] == request["event_id"])
+            .expect("quota linked to its own request");
+        assert_eq!(quota["weekly"]["used_percent"], used_percent);
+        assert_eq!(quota["weekly"]["reset_at"], reset_at);
+        assert!(
+            quota["credits"].is_null(),
+            "credits from a separate event must not attach to this weekly reading"
+        );
+    }
+
+    let serialized = serde_json::to_string(&quotas).expect("quota records serialize");
+    for balance in ["11.5", "22.5"] {
+        assert!(
+            !serialized.contains(balance),
+            "separate credits-only event balance {balance:?} must not enter any quota record"
+        );
+    }
+}
+
+/// A quota event split across transport chunks is still observed, and its
+/// timestamp is the chunk arrival time rather than the later request finish. An
+/// additional model-specific pool is ignored so it cannot overwrite the
+/// subscription weekly state.
+#[tokio::test]
+async fn chunked_codex_rate_limits_uses_event_time_and_default_pool_only() {
+    let fake_app = Router::new().route("/responses", post(chunked_quota_upstream_handler));
+    let upstream_url = spawn(fake_app).await;
+
+    let usage_dir = tempfile::TempDir::new().unwrap();
+    let usage_file = usage_dir.path().join("usage.jsonl");
+    let machine_keys =
+        BTreeMap::from([(TEST_METER_KEY_DIGEST.to_string(), String::from("machine-a"))]);
+    let gateway = Gateway::for_tests(
+        reqwest::Url::parse(&upstream_url).expect("fake upstream url"),
+        machine_keys,
+        &usage_file,
+    );
+    let gateway_url = spawn(gateway.router()).await;
+
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .header("x-meter-key", "test-meter-key-machine-a")
+        .body("opaque-request-body-42")
+        .send()
+        .await
+        .expect("caller reaches gateway");
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.bytes().await.expect("gateway response body");
+
+    let records = wait_for_jsonl_records(&usage_file, 2).await;
+    let request = records
+        .iter()
+        .find(|record| record["kind"] == "request")
+        .expect("request record");
+    let quota = records
+        .iter()
+        .find(|record| record["kind"] == "quota")
+        .expect("quota record");
+    assert_eq!(
+        quota["weekly"]["used_percent"], 100.0,
+        "default codex pool wins over the model-specific pool"
+    );
+    assert_eq!(quota["weekly"]["reset_at"], 1765600000);
+    assert!(
+        quota["timestamp"].as_str().expect("quota timestamp")
+            < request["timestamp"].as_str().expect("request timestamp"),
+        "quota timestamp is the event arrival time, not request finalization"
+    );
+}
+
+/// Missing protocol fields stay missing: a weekly window without `reset_at`
+/// records a null reset, and a non-numeric credit balance is discarded rather
+/// than copied into the audit. A missing weekly window records no quota
+/// observation at all, even when credits are available.
+#[tokio::test]
+async fn absent_quota_fields_are_never_invented() {
+    let upstream = FakeUpstream::default();
+    let fake_app = Router::new()
+        .route("/responses", post(canned_upstream_handler))
+        .with_state(upstream.clone());
+    let upstream_url = spawn(fake_app).await;
+
+    // Header-only weekly window with no reset timestamp and arbitrary text in
+    // the balance header, which must never reach the audit.
+    upstream.queue.lock().unwrap().push(CannedResponse {
+        status: StatusCode::OK,
+        headers: vec![
+            ("content-type".to_string(), "text/event-stream".to_string()),
+            (
+                "x-codex-secondary-used-percent".to_string(),
+                "100".to_string(),
+            ),
+            (
+                "x-codex-secondary-window-minutes".to_string(),
+                "10080".to_string(),
+            ),
+            (
+                "x-codex-credits-has-credits".to_string(),
+                "true".to_string(),
+            ),
+            ("x-codex-credits-unlimited".to_string(), "false".to_string()),
+            (
+                "x-codex-credits-balance".to_string(),
+                "not-a-number-SECRET".to_string(),
+            ),
+        ],
+        body: STREAMING_RESPONSE_FIXTURE.as_bytes().to_vec(),
+    });
+    // Only a 5h window plus credits: no weekly evidence, so no quota record.
+    upstream.queue.lock().unwrap().push(CannedResponse {
+        status: StatusCode::OK,
+        headers: vec![
+            ("content-type".to_string(), "text/event-stream".to_string()),
+            (
+                "x-codex-primary-used-percent".to_string(),
+                "42.5".to_string(),
+            ),
+            (
+                "x-codex-primary-window-minutes".to_string(),
+                "300".to_string(),
+            ),
+            (
+                "x-codex-credits-has-credits".to_string(),
+                "true".to_string(),
+            ),
+            ("x-codex-credits-unlimited".to_string(), "false".to_string()),
+        ],
+        body: STREAMING_RESPONSE_FIXTURE.as_bytes().to_vec(),
+    });
+
+    let usage_dir = tempfile::TempDir::new().unwrap();
+    let usage_file = usage_dir.path().join("usage.jsonl");
+    let machine_keys =
+        BTreeMap::from([(TEST_METER_KEY_DIGEST.to_string(), String::from("machine-a"))]);
+    let gateway = Gateway::for_tests(
+        reqwest::Url::parse(&upstream_url).expect("fake upstream url"),
+        machine_keys,
+        &usage_file,
+    );
+    let gateway_url = spawn(gateway.router()).await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .header("x-meter-key", "test-meter-key-machine-a")
+        .body("opaque-request-body-42")
+        .send()
+        .await
+        .expect("caller reaches gateway");
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.bytes().await.expect("gateway response body");
+
+    let records = wait_for_jsonl_records(&usage_file, 2).await;
+    let quota = records
+        .iter()
+        .find(|record| record["kind"] == "quota")
+        .expect("weekly header produced a quota record");
+    assert!(quota["weekly"]["reset_at"].is_null());
+    assert_eq!(quota["credits"]["has_credits"], true);
+    assert!(quota["credits"]["balance"].is_null());
+    assert!(
+        !serde_json::to_string(&quota)
+            .expect("quota record serializes")
+            .contains("not-a-number-SECRET"),
+        "arbitrary balance header text must never enter the audit"
+    );
+
+    let response = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .header("x-meter-key", "test-meter-key-machine-a")
+        .body("opaque-request-body-42")
+        .send()
+        .await
+        .expect("caller reaches gateway");
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.bytes().await.expect("gateway response body");
+
+    let records = wait_for_jsonl_records(&usage_file, 3).await;
+    assert_eq!(records.len(), 3, "second request records no quota line");
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record["kind"] == "quota")
+            .count(),
+        1,
+        "credits without a weekly window are not a weekly observation"
+    );
+}
+
+/// A quota observation is attached even when the upstream rejects the request:
+/// an exhausted weekly window commonly surfaces on a 429 response.
+#[tokio::test]
+async fn upstream_error_response_still_records_the_observed_weekly_quota() {
+    let upstream = FakeUpstream::default();
+    let fake_app = Router::new()
+        .route("/responses", post(canned_upstream_handler))
+        .with_state(upstream.clone());
+    let upstream_url = spawn(fake_app).await;
+
+    upstream.queue.lock().unwrap().push(CannedResponse {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        headers: vec![
+            ("content-type".to_string(), "application/json".to_string()),
+            (
+                "x-codex-secondary-used-percent".to_string(),
+                "100".to_string(),
+            ),
+            (
+                "x-codex-secondary-window-minutes".to_string(),
+                "10080".to_string(),
+            ),
+            (
+                "x-codex-secondary-reset-at".to_string(),
+                "1765700000".to_string(),
+            ),
+        ],
+        body: b"{\"error\":\"synthetic-rate-limit\"}".to_vec(),
+    });
+
+    let usage_dir = tempfile::TempDir::new().unwrap();
+    let usage_file = usage_dir.path().join("usage.jsonl");
+    let machine_keys =
+        BTreeMap::from([(TEST_METER_KEY_DIGEST.to_string(), String::from("machine-a"))]);
+    let gateway = Gateway::for_tests(
+        reqwest::Url::parse(&upstream_url).expect("fake upstream url"),
+        machine_keys,
+        &usage_file,
+    );
+    let gateway_url = spawn(gateway.router()).await;
+
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .header("x-meter-key", "test-meter-key-machine-a")
+        .body("opaque-request-body-42")
+        .send()
+        .await
+        .expect("caller reaches gateway");
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        response
+            .bytes()
+            .await
+            .expect("gateway response body")
+            .as_ref(),
+        b"{\"error\":\"synthetic-rate-limit\"}",
+        "the upstream error body is forwarded unchanged"
+    );
+
+    let records = wait_for_jsonl_records(&usage_file, 2).await;
+    let request = records
+        .iter()
+        .find(|record| record["kind"] == "request")
+        .expect("request record");
+    let quota = records
+        .iter()
+        .find(|record| record["kind"] == "quota")
+        .expect("quota record");
+    assert_eq!(request["outcome"], "upstream_error");
+    assert!(request["usage"].is_null());
+    assert_eq!(quota["request_event_id"], request["event_id"]);
+    assert_eq!(quota["weekly"]["used_percent"], 100.0);
+    assert_eq!(quota["weekly"]["reset_at"], 1765700000);
+}
+
+/// Two requests with different weekly observations and accounts keep their own
+/// correlation: each quota record joins the request record it was observed
+/// during, never another request's state.
+#[tokio::test]
+async fn quota_observations_correlate_with_their_own_request() {
+    let upstream = FakeUpstream::default();
+    let fake_app = Router::new()
+        .route("/responses", post(canned_upstream_handler))
+        .with_state(upstream.clone());
+    let upstream_url = spawn(fake_app).await;
+
+    for (model, used, reset) in [
+        ("synthetic-model-001", "40", "1765800000"),
+        ("synthetic-model-002", "100", "1765900000"),
+    ] {
+        upstream.queue.lock().unwrap().push(CannedResponse {
+            status: StatusCode::OK,
+            headers: vec![
+                ("content-type".to_string(), "text/event-stream".to_string()),
+                (
+                    "x-codex-secondary-used-percent".to_string(),
+                    used.to_string(),
+                ),
+                (
+                    "x-codex-secondary-window-minutes".to_string(),
+                    "10080".to_string(),
+                ),
+                ("x-codex-secondary-reset-at".to_string(), reset.to_string()),
+            ],
+            body: streaming_response_fixture(model).into_bytes(),
+        });
+    }
+
+    let usage_dir = tempfile::TempDir::new().unwrap();
+    let usage_file = usage_dir.path().join("usage.jsonl");
+    let machine_keys =
+        BTreeMap::from([(TEST_METER_KEY_DIGEST.to_string(), String::from("machine-a"))]);
+    let gateway = Gateway::for_tests(
+        reqwest::Url::parse(&upstream_url).expect("fake upstream url"),
+        machine_keys,
+        &usage_file,
+    );
+    let gateway_url = spawn(gateway.router()).await;
+    let client = reqwest::Client::new();
+
+    for (account, model) in [
+        ("synthetic-account-a", "synthetic-model-001"),
+        ("synthetic-account-b", "synthetic-model-002"),
+    ] {
+        let response = client
+            .post(format!("{gateway_url}/v1/responses"))
+            .header("x-meter-key", "test-meter-key-machine-a")
+            .header("chatgpt-account-id", account)
+            .body("opaque-request-body-42")
+            .send()
+            .await
+            .expect("caller reaches gateway");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.bytes().await.expect("gateway response body");
+        assert_eq!(body.as_ref(), streaming_response_fixture(model).as_bytes());
+    }
+
+    let records = wait_for_jsonl_records(&usage_file, 4).await;
+    assert_eq!(
+        records.len(),
+        4,
+        "two request records and two quota records"
+    );
+    let requests: Vec<_> = records
+        .iter()
+        .filter(|record| record["kind"] == "request")
+        .collect();
+    let quotas: Vec<_> = records
+        .iter()
+        .filter(|record| record["kind"] == "quota")
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(quotas.len(), 2);
+
+    for (model, used, reset) in [
+        ("synthetic-model-001", 40.0, 1765800000),
+        ("synthetic-model-002", 100.0, 1765900000),
+    ] {
+        let request = requests
+            .iter()
+            .find(|record| record["model"] == model)
+            .expect("request with the model");
+        let quota = quotas
+            .iter()
+            .find(|record| record["request_event_id"] == request["event_id"])
+            .expect("quota linked to its own request");
+        assert_eq!(quota["weekly"]["used_percent"], used);
+        assert_eq!(quota["weekly"]["reset_at"], reset);
+        assert_eq!(
+            quota["account_hash"], request["account_hash"],
+            "quota observation carries the request's account correlation"
         );
     }
 }
