@@ -226,23 +226,29 @@ impl QuotaObservation {
     /// a 5-hour-only header set therefore produces no weekly evidence.
     pub(crate) fn from_headers(headers: &HeaderMap) -> Self {
         let weekly = weekly_from_headers(headers);
+        // Credits describe the same observed snapshot as the weekly reading.
+        // A credits-only header set is not attached to a later weekly event.
+        let credits = if weekly.is_some() {
+            credits_from_headers(headers)
+        } else {
+            None
+        };
         let weekly_observed_at = weekly.as_ref().map(|_| now_timestamp());
         QuotaObservation {
             weekly,
-            credits: credits_from_headers(headers),
+            credits,
             weekly_observed_at,
         }
     }
 
-    /// Later observation evidence supersedes earlier evidence only for the
-    /// fields it actually reports. A sparse rolling SSE event must not erase a
-    /// weekly reading already seen in the response headers.
+    /// Later evidence replaces the retained weekly snapshot as a whole: its
+    /// timestamp and its optional credits. A sparse rolling event without a
+    /// weekly window does not erase an existing weekly reading, and credits from
+    /// a separate event are never attached to another event's weekly reading.
     fn merge(&mut self, update: QuotaObservation) {
-        if update.weekly.is_some() {
-            self.weekly = update.weekly;
+        if let Some(weekly) = update.weekly {
+            self.weekly = Some(weekly);
             self.weekly_observed_at = update.weekly_observed_at;
-        }
-        if update.credits.is_some() {
             self.credits = update.credits;
         }
     }
@@ -415,24 +421,22 @@ fn quota_event_from_value(
     if !is_default_codex_pool(value) {
         return None;
     }
-    let mut observation = QuotaObservation::default();
-    if let Some(details) = value
+    let weekly = value
         .get("rate_limits")
         .and_then(serde_json::Value::as_object)
-    {
-        for slot in ["secondary", "primary"] {
-            if let Some(weekly) = details.get(slot).and_then(weekly_from_event_window) {
-                observation.weekly = Some(weekly);
-                observation.weekly_observed_at =
-                    Some(observed_at.to_rfc3339_opts(SecondsFormat::Secs, true));
-                break;
-            }
-        }
-    }
-    if let Some(credits) = value.get("credits").and_then(credits_from_event) {
-        observation.credits = Some(credits);
-    }
-    Some(observation)
+        .and_then(|details| {
+            ["secondary", "primary"]
+                .into_iter()
+                .find_map(|slot| details.get(slot).and_then(weekly_from_event_window))
+        })?;
+    // Credits are retained only when this same event also carries the weekly
+    // reading they describe. A credits-only event never attaches to another
+    // event's weekly snapshot.
+    Some(QuotaObservation {
+        weekly: Some(weekly),
+        credits: value.get("credits").and_then(credits_from_event),
+        weekly_observed_at: Some(observed_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
+    })
 }
 
 fn weekly_from_event_window(value: &serde_json::Value) -> Option<WeeklyQuota> {

@@ -176,8 +176,11 @@ Evidence comes only from the official Codex protocol: the default `x-codex-prima
 `x-codex-secondary-*` response headers and `codex.rate_limits` SSE events. The weekly window is the one
 whose `window_minutes` is approximately `10080`; a 5-hour-only window is not weekly evidence. For SSE,
 only the default `codex` pool is accepted (`metered_limit_name` / `limit_name` absent or `codex`), so an
-additional model-specific pool cannot overwrite the subscription weekly state. Later evidence supersedes
-earlier evidence only for the fields it actually reports; absent fields stay `null`.
+additional model-specific pool cannot overwrite the subscription weekly state. Later weekly evidence
+replaces the retained weekly snapshot as a whole, including its observation time. Optional credits are
+retained only when the same header snapshot or SSE event that supplies the retained weekly window also
+supplies them; a credits-only observation is ignored and never attaches another event's balance. Evidence
+without a weekly window does not erase an existing weekly reading; absent fields stay `null`.
 
 | Field | Type / enum |
 |---|---|
@@ -189,7 +192,7 @@ earlier evidence only for the fields it actually reports; absent fields stay `nu
 | `machine_id` | Stable identifier derived from the key mapping |
 | `account_hash` | Same digest semantics as the request record; may be `null` |
 | `weekly` | `null` or object `{used_percent, window_minutes, reset_at}`; `used_percent` is stored as reported and may exceed `100`, `reset_at` is upstream Unix seconds or `null` |
-| `credits` | `null` or object `{has_credits, unlimited, balance}`; the booleans are availability evidence, and `balance` is a bounded finite number or `null` |
+| `credits` | `null` or object `{has_credits, unlimited, balance}` observed together with the retained weekly window; the booleans are availability evidence, and `balance` is a bounded finite number or `null` |
 
 The record is **snapshot-only**: it reports the state observed at `timestamp`, not a delta and not a charge.
 Repeated identical snapshots may appear. `has_credits`, `unlimited`, and `balance` never imply a per-request

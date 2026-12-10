@@ -85,6 +85,36 @@ fn quota_sse_event(secondary_used_percent: &str, secondary_reset_at: &str) -> St
     )
 }
 
+fn quota_sse_weekly_only(secondary_used_percent: &str, secondary_reset_at: &str) -> String {
+    let used_percent: f64 = secondary_used_percent
+        .parse()
+        .expect("synthetic used percent");
+    let reset_at: i64 = secondary_reset_at.parse().expect("synthetic reset time");
+    let event = serde_json::json!({
+        "type": "codex.rate_limits",
+        "rate_limits": {
+            "secondary": {
+                "used_percent": used_percent,
+                "window_minutes": 10080,
+                "reset_at": reset_at
+            }
+        }
+    });
+    format!("event: codex.rate_limits\ndata: {event}\n\n")
+}
+
+fn quota_sse_credits_only(balance: &str) -> String {
+    let event = serde_json::json!({
+        "type": "codex.rate_limits",
+        "credits": {
+            "has_credits": true,
+            "unlimited": false,
+            "balance": balance
+        }
+    });
+    format!("event: codex.rate_limits\ndata: {event}\n\n")
+}
+
 /// A synthetic terminal Responses SSE event whose body model is caller-supplied,
 /// so parallel requests can be correlated with their own quota observations.
 fn streaming_response_fixture(model: &str) -> String {
@@ -815,6 +845,120 @@ async fn codex_rate_limits_sse_updates_the_linked_quota_observation() {
     assert_eq!(quota["weekly"]["window_minutes"], 10080);
     assert_eq!(quota["weekly"]["reset_at"], 1765600000);
     assert_eq!(quota["credits"]["balance"], 3.25);
+}
+
+/// Credits are retained only when the same event also carries the weekly
+/// reading. Both event orders are covered: credits-only then weekly-only, and
+/// weekly-only then credits-only. Neither quota record may inherit the other
+/// event's balance.
+#[tokio::test]
+async fn credits_stay_with_the_weekly_event_they_were_observed_with() {
+    let upstream = FakeUpstream::default();
+    let fake_app = Router::new()
+        .route("/responses", post(canned_upstream_handler))
+        .with_state(upstream.clone());
+    let upstream_url = spawn(fake_app).await;
+
+    let credits_first_model = "synthetic-credits-first";
+    let mut credits_first = String::new();
+    credits_first.push_str(&quota_sse_credits_only("11.5"));
+    credits_first.push_str(&quota_sse_weekly_only("61", "1765810000"));
+    credits_first.push_str(&streaming_response_fixture(credits_first_model));
+    let credits_first_body = credits_first.into_bytes();
+    upstream.queue.lock().unwrap().push(CannedResponse {
+        status: StatusCode::OK,
+        headers: vec![("content-type".to_string(), "text/event-stream".to_string())],
+        body: credits_first_body.clone(),
+    });
+
+    let weekly_first_model = "synthetic-weekly-first";
+    let mut weekly_first = String::new();
+    weekly_first.push_str(&quota_sse_weekly_only("62", "1765820000"));
+    weekly_first.push_str(&quota_sse_credits_only("22.5"));
+    weekly_first.push_str(&streaming_response_fixture(weekly_first_model));
+    let weekly_first_body = weekly_first.into_bytes();
+    upstream.queue.lock().unwrap().push(CannedResponse {
+        status: StatusCode::OK,
+        headers: vec![("content-type".to_string(), "text/event-stream".to_string())],
+        body: weekly_first_body.clone(),
+    });
+
+    let usage_dir = tempfile::TempDir::new().unwrap();
+    let usage_file = usage_dir.path().join("usage.jsonl");
+    let machine_keys =
+        BTreeMap::from([(TEST_METER_KEY_DIGEST.to_string(), String::from("machine-a"))]);
+    let gateway = Gateway::for_tests(
+        reqwest::Url::parse(&upstream_url).expect("fake upstream url"),
+        machine_keys,
+        &usage_file,
+    );
+    let gateway_url = spawn(gateway.router()).await;
+    let client = reqwest::Client::new();
+
+    for expected_body in [credits_first_body, weekly_first_body] {
+        let response = client
+            .post(format!("{gateway_url}/v1/responses"))
+            .header("x-meter-key", "test-meter-key-machine-a")
+            .body("opaque-request-body-42")
+            .send()
+            .await
+            .expect("caller reaches gateway");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .bytes()
+                .await
+                .expect("gateway response body")
+                .as_ref(),
+            expected_body.as_slice(),
+            "quota events are forwarded unchanged"
+        );
+    }
+
+    let records = wait_for_jsonl_records(&usage_file, 4).await;
+    assert_eq!(
+        records.len(),
+        4,
+        "two request records and two quota records"
+    );
+    let requests: Vec<_> = records
+        .iter()
+        .filter(|record| record["kind"] == "request")
+        .collect();
+    let quotas: Vec<_> = records
+        .iter()
+        .filter(|record| record["kind"] == "quota")
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(quotas.len(), 2);
+
+    for (model, used_percent, reset_at) in [
+        (credits_first_model, 61.0, 1765810000),
+        (weekly_first_model, 62.0, 1765820000),
+    ] {
+        let request = requests
+            .iter()
+            .find(|record| record["model"] == model)
+            .expect("request with the model");
+        let quota = quotas
+            .iter()
+            .find(|record| record["request_event_id"] == request["event_id"])
+            .expect("quota linked to its own request");
+        assert_eq!(quota["weekly"]["used_percent"], used_percent);
+        assert_eq!(quota["weekly"]["reset_at"], reset_at);
+        assert!(
+            quota["credits"].is_null(),
+            "credits from a separate event must not attach to this weekly reading"
+        );
+    }
+
+    let serialized = serde_json::to_string(&quotas).expect("quota records serialize");
+    for balance in ["11.5", "22.5"] {
+        assert!(
+            !serialized.contains(balance),
+            "separate credits-only event balance {balance:?} must not enter any quota record"
+        );
+    }
 }
 
 /// A quota event split across transport chunks is still observed, and its
