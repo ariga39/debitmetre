@@ -22,7 +22,7 @@
 //!
 //! [ariga39/orihsus]: https://github.com/ariga39/orihsus
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
@@ -477,6 +477,18 @@ fn credits_from_event(value: &serde_json::Value) -> Option<CreditsQuota> {
     })
 }
 
+/// Maximum request body bytes mirrored for `reasoning.effort` observation.
+/// Larger request bodies continue forwarding unchanged while their effort
+/// annotation is left unobserved (`None`).
+const MAX_REQUEST_MIRROR_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum decompressed bytes read from a `Content-Encoding: zstd` request
+/// mirror when extracting `reasoning.effort`.
+const MAX_DECOMPRESSED_EFFORT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum byte length of a retained `reasoning.effort` string.
+const MAX_REASONING_EFFORT_BYTES: usize = 64;
+
 /// Shared observation of the caller's request body for the single declared
 /// reasoning-effort fact (issue #36). A streaming observer mirrors the forwarded
 /// request bytes without changing them; once the lifecycle finalizes the mirror
@@ -499,6 +511,7 @@ pub(crate) struct RequestEffort {
     mirror: Vec<u8>,
     effort: Option<String>,
     parsed: bool,
+    overflowed: bool,
 }
 
 impl RequestEffort {
@@ -508,14 +521,23 @@ impl RequestEffort {
             mirror: Vec::new(),
             effort: None,
             parsed: false,
+            overflowed: false,
         }
     }
 
     /// Mirror one forwarded request chunk; the caller's bytes are untouched.
-    /// Each byte is retained once and the whole mirror is decoded and parsed a
-    /// single time by [`RequestEffort::finish`]; there is no per-chunk reparse.
+    /// Each byte is retained once up to `MAX_REQUEST_MIRROR_BYTES` and the
+    /// whole mirror is decoded and parsed a single time by
+    /// [`RequestEffort::finish`]; there is no per-chunk reparse. Once the
+    /// ceiling is exceeded the mirror buffer is released immediately and
+    /// further chunks are ignored while forwarding continues unchanged.
     pub(crate) fn observe(&mut self, chunk: &[u8]) {
-        if self.parsed {
+        if self.parsed || self.overflowed {
+            return;
+        }
+        if self.mirror.len().saturating_add(chunk.len()) > MAX_REQUEST_MIRROR_BYTES {
+            self.overflowed = true;
+            self.mirror = Vec::new();
             return;
         }
         self.mirror.extend_from_slice(chunk);
@@ -525,12 +547,15 @@ impl RequestEffort {
     /// normal accepted flow completes the request body before the terminal
     /// response); later calls are no-ops. It never runs on the forwarding path,
     /// so request EOF is not delayed. A partial mirror from an early
-    /// failure/cancel simply fails to decode/parse and records no effort.
+    /// failure/cancel or an overflowed mirror records no effort.
     pub(crate) fn finish(&mut self) {
         if self.parsed {
             return;
         }
         self.parsed = true;
+        if self.overflowed {
+            return;
+        }
         let mirror = std::mem::take(&mut self.mirror);
         self.effort = declared_effort_from(&mirror, self.encoding.as_deref());
     }
@@ -591,11 +616,22 @@ fn declared_effort_from(raw: &[u8], encoding: Option<&str>) -> Option<String> {
         EncodingKind::Identity => serde_json::from_slice(raw).ok()?,
         EncodingKind::Zstd => {
             let decoder = zstd::stream::read::Decoder::new(raw).ok()?;
-            serde_json::from_reader(decoder).ok()?
+            let mut limited = decoder.take(MAX_DECOMPRESSED_EFFORT_BYTES + 1);
+            let declared = serde_json::from_reader(&mut limited).ok()?;
+            if limited.limit() == 0 {
+                return None;
+            }
+            declared
         }
         EncodingKind::Unsupported => return None,
     };
-    declared.reasoning?.effort
+    let effort = declared.reasoning?.effort?;
+    if effort.len() > MAX_REASONING_EFFORT_BYTES
+        || effort.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return None;
+    }
+    Some(effort)
 }
 
 /// Result of extracting usage from a completed stream.
@@ -1106,4 +1142,148 @@ fn warn_once(flag: &AtomicBool, message: &str) -> bool {
     }
     eprintln!("{message}");
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn zstd_raw_block(data: &[u8], last: bool) -> Vec<u8> {
+        let header = ((data.len() as u32) << 3) | u32::from(last);
+        let mut out = Vec::with_capacity(3 + data.len());
+        out.extend_from_slice(&header.to_le_bytes()[..3]);
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn zstd_rle_block(byte: u8, repeat: usize, last: bool) -> Vec<u8> {
+        let header = ((repeat as u32) << 3) | (1 << 1) | u32::from(last);
+        let mut out = Vec::with_capacity(4);
+        out.extend_from_slice(&header.to_le_bytes()[..3]);
+        out.push(byte);
+        out
+    }
+
+    #[test]
+    fn request_effort_observes_normal_identity_and_zstd_bodies() {
+        for effort in ["low", "medium", "high", "xhigh"] {
+            let payload = format!(r#"{{"model":"gpt-5.2","reasoning":{{"effort":"{effort}"}}}}"#);
+
+            let mut identity = RequestEffort::new(None);
+            identity.observe(payload.as_bytes());
+            identity.finish();
+            assert_eq!(identity.effort().as_deref(), Some(effort));
+
+            let compressed = zstd::stream::encode_all(payload.as_bytes(), 3).unwrap();
+            let mut zstd_obs = RequestEffort::new(Some("zstd".to_string()));
+            zstd_obs.observe(&compressed);
+            zstd_obs.finish();
+            assert_eq!(zstd_obs.effort().as_deref(), Some(effort));
+        }
+    }
+
+    #[test]
+    fn request_effort_mirror_caps_size_and_releases_buffer_on_overflow() {
+        let prefix = br#"{"reasoning":{"effort":"high"},"pad":""#;
+        let suffix = br#""}"#;
+        let exact_pad_len = MAX_REQUEST_MIRROR_BYTES - prefix.len() - suffix.len();
+        let mut exact = Vec::with_capacity(MAX_REQUEST_MIRROR_BYTES);
+        exact.extend_from_slice(prefix);
+        exact.resize(prefix.len() + exact_pad_len, b'a');
+        exact.extend_from_slice(suffix);
+        assert_eq!(exact.len(), MAX_REQUEST_MIRROR_BYTES);
+
+        let mut at_limit = RequestEffort::new(None);
+        at_limit.observe(&exact[..1024]);
+        at_limit.observe(&exact[1024..]);
+        at_limit.finish();
+        assert_eq!(at_limit.effort().as_deref(), Some("high"));
+
+        let mut over_limit = RequestEffort::new(None);
+        over_limit.observe(&exact[..1024]);
+        over_limit.observe(&exact[1024..]);
+        over_limit.observe(b" ");
+        assert!(over_limit.overflowed);
+        assert_eq!(over_limit.mirror.len(), 0);
+        assert_eq!(over_limit.mirror.capacity(), 0);
+        // Subsequent chunks are ignored after overflow.
+        over_limit.observe(br#"{"reasoning":{"effort":"low"}}"#);
+        assert_eq!(over_limit.mirror.len(), 0);
+        over_limit.finish();
+        assert_eq!(over_limit.effort(), None);
+    }
+
+    #[test]
+    fn zstd_decompression_is_bounded_against_rle_bomb_and_exact_limit() {
+        // High-ratio RFC 8878 zstd RLE bomb: 96 x 128 KiB = 12 MiB of 'A' inside reasoning.effort.
+        let mut bomb = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x38];
+        bomb.extend_from_slice(&zstd_raw_block(
+            br#"{"reasoning":{"effort":"DEBITMETRE_ZSTD_BOMB_MARKER_"#,
+            false,
+        ));
+        for _ in 0..96 {
+            bomb.extend_from_slice(&zstd_rle_block(b'A', 131_072, false));
+        }
+        bomb.extend_from_slice(&zstd_raw_block(br#""}}"#, true));
+
+        let mut observer = RequestEffort::new(Some("zstd".to_string()));
+        observer.observe(&bomb);
+        observer.finish();
+        assert_eq!(observer.effort(), None);
+
+        // A compressed valid JSON body right at MAX_DECOMPRESSED_EFFORT_BYTES succeeds,
+        // while one byte larger is dropped.
+        let prefix = br#"{"reasoning":{"effort":"high"},"pad":""#;
+        let suffix = br#""}"#;
+        let pad_len = (MAX_DECOMPRESSED_EFFORT_BYTES as usize) - prefix.len() - suffix.len();
+        let mut at_cap = Vec::with_capacity(MAX_DECOMPRESSED_EFFORT_BYTES as usize);
+        at_cap.extend_from_slice(prefix);
+        at_cap.resize(prefix.len() + pad_len, b'x');
+        at_cap.extend_from_slice(suffix);
+        assert_eq!(at_cap.len() as u64, MAX_DECOMPRESSED_EFFORT_BYTES);
+
+        let compressed_at_cap = zstd::stream::encode_all(at_cap.as_slice(), 3).unwrap();
+        assert_eq!(
+            declared_effort_from(&compressed_at_cap, Some("zstd")).as_deref(),
+            Some("high")
+        );
+
+        let mut over_cap = at_cap;
+        over_cap.push(b' ');
+        assert_eq!(over_cap.len() as u64, MAX_DECOMPRESSED_EFFORT_BYTES + 1);
+        let compressed_over_cap = zstd::stream::encode_all(over_cap.as_slice(), 3).unwrap();
+        assert_eq!(
+            declared_effort_from(&compressed_over_cap, Some("zstd")),
+            None
+        );
+    }
+
+    #[test]
+    fn reasoning_effort_rejects_oversized_and_control_character_values() {
+        let max_valid = "a".repeat(MAX_REASONING_EFFORT_BYTES);
+        let max_valid_body = format!(r#"{{"reasoning":{{"effort":"{max_valid}"}}}}"#);
+        assert_eq!(
+            declared_effort_from(max_valid_body.as_bytes(), None).as_deref(),
+            Some(max_valid.as_str())
+        );
+
+        let too_long = "a".repeat(MAX_REASONING_EFFORT_BYTES + 1);
+        let too_long_body = format!(r#"{{"reasoning":{{"effort":"{too_long}"}}}}"#);
+        assert_eq!(declared_effort_from(too_long_body.as_bytes(), None), None);
+
+        for escaped in [
+            r"high\nlow",
+            r"high\rlow",
+            r"high\u0000low",
+            r"high\u001flow",
+            r"high\u007flow",
+        ] {
+            let body = format!(r#"{{"reasoning":{{"effort":"{escaped}"}}}}"#);
+            assert_eq!(
+                declared_effort_from(body.as_bytes(), None),
+                None,
+                "control character in {escaped} must be rejected"
+            );
+        }
+    }
 }
