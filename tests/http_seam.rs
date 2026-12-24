@@ -1534,6 +1534,237 @@ async fn accepted_zstd_request_records_declared_effort_while_forwarding_compress
     assert_eq!(usage["total"], 17);
 }
 
+fn zstd_raw_block(data: &[u8], last: bool) -> Vec<u8> {
+    let header = ((data.len() as u32) << 3) | u32::from(last);
+    let mut out = Vec::with_capacity(3 + data.len());
+    out.extend_from_slice(&header.to_le_bytes()[..3]);
+    out.extend_from_slice(data);
+    out
+}
+
+fn zstd_rle_block(byte: u8, repeat: usize, last: bool) -> Vec<u8> {
+    let header = ((repeat as u32) << 3) | (1 << 1) | u32::from(last);
+    let mut out = Vec::with_capacity(4);
+    out.extend_from_slice(&header.to_le_bytes()[..3]);
+    out.push(byte);
+    out
+}
+
+/// A high-ratio RFC 8878 zstd RLE frame expanding to ~12 MiB inside
+/// `reasoning.effort` must not expand into memory or bloat `usage.jsonl`: the
+/// request is still forwarded byte-for-byte unchanged and metered normally,
+/// while `reasoning_effort` is recorded as `null`.
+#[tokio::test]
+async fn zstd_rle_bomb_forwards_unchanged_and_records_null_reasoning_effort() {
+    let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x38];
+    frame.extend_from_slice(&zstd_raw_block(
+        br#"{"reasoning":{"effort":"DEBITMETRE_ZSTD_BOMB_MARKER_"#,
+        false,
+    ));
+    for _ in 0..96 {
+        frame.extend_from_slice(&zstd_rle_block(b'A', 131_072, false));
+    }
+    frame.extend_from_slice(&zstd_raw_block(br#""}}"#, true));
+
+    let upstream = FakeUpstream::default();
+    let fake_app = Router::new()
+        .route("/responses", post(canned_upstream_handler))
+        .with_state(upstream.clone());
+    let upstream_url = spawn(fake_app).await;
+
+    upstream.queue.lock().unwrap().push(CannedResponse {
+        status: StatusCode::OK,
+        headers: vec![("content-type".to_string(), "text/event-stream".to_string())],
+        body: STREAMING_RESPONSE_FIXTURE.as_bytes().to_vec(),
+    });
+
+    let usage_dir = tempfile::TempDir::new().unwrap();
+    let usage_file = usage_dir.path().join("usage.jsonl");
+    let machine_keys =
+        BTreeMap::from([(TEST_METER_KEY_DIGEST.to_string(), String::from("machine-a"))]);
+    let gateway = Gateway::for_tests(
+        reqwest::Url::parse(&upstream_url).expect("fake upstream url"),
+        machine_keys,
+        &usage_file,
+    );
+    let gateway_url = spawn(gateway.router()).await;
+
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .header("x-meter-key", "test-meter-key-machine-a")
+        .header("content-encoding", "zstd")
+        .body(frame.clone())
+        .send()
+        .await
+        .expect("caller reaches gateway");
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.bytes().await.expect("gateway response body");
+
+    let captured = upstream
+        .captured
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("fake upstream received the request");
+    assert_eq!(
+        captured.body, frame,
+        "compressed request bytes are still forwarded byte-for-byte"
+    );
+
+    let record = wait_for_jsonl_record(&usage_file).await;
+    assert!(
+        record["reasoning_effort"].is_null(),
+        "zstd bomb must record null reasoning_effort, got: {:?}",
+        record["reasoning_effort"]
+    );
+    assert_eq!(record["accounting_quality"], "complete");
+    assert_eq!(record["usage"]["total"], 17);
+
+    let raw_line = std::fs::read_to_string(&usage_file).expect("read usage.jsonl");
+    assert!(
+        raw_line.len() < 4096,
+        "usage.jsonl line must stay bounded, got {} bytes",
+        raw_line.len()
+    );
+    assert!(
+        !raw_line.contains("DEBITMETRE_ZSTD_BOMB_MARKER_"),
+        "audit log must not contain bomb marker"
+    );
+}
+
+/// An oversized identity request body above the mirror ceiling still forwards
+/// byte-for-byte unchanged and meters usage normally, while leaving
+/// `reasoning_effort` unobserved (`null`).
+#[tokio::test]
+async fn oversized_identity_request_forwards_unchanged_and_records_null_reasoning_effort() {
+    let pad = "x".repeat(4 * 1024 * 1024 + 1024);
+    let body = format!(
+        r#"{{"model":"synthetic-model-001","reasoning":{{"effort":"high"}},"input":"{pad}"}}"#
+    );
+
+    let upstream = FakeUpstream::default();
+    let fake_app = Router::new()
+        .route("/responses", post(canned_upstream_handler))
+        .with_state(upstream.clone());
+    let upstream_url = spawn(fake_app).await;
+
+    upstream.queue.lock().unwrap().push(CannedResponse {
+        status: StatusCode::OK,
+        headers: vec![("content-type".to_string(), "text/event-stream".to_string())],
+        body: STREAMING_RESPONSE_FIXTURE.as_bytes().to_vec(),
+    });
+
+    let usage_dir = tempfile::TempDir::new().unwrap();
+    let usage_file = usage_dir.path().join("usage.jsonl");
+    let machine_keys =
+        BTreeMap::from([(TEST_METER_KEY_DIGEST.to_string(), String::from("machine-a"))]);
+    let gateway = Gateway::for_tests(
+        reqwest::Url::parse(&upstream_url).expect("fake upstream url"),
+        machine_keys,
+        &usage_file,
+    );
+    let gateway_url = spawn(gateway.router()).await;
+
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{gateway_url}/v1/responses"))
+        .header("x-meter-key", "test-meter-key-machine-a")
+        .body(body.clone())
+        .send()
+        .await
+        .expect("caller reaches gateway");
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.bytes().await.expect("gateway response body");
+
+    let captured = upstream
+        .captured
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("fake upstream received the oversized request");
+    assert_eq!(
+        captured.body.len(),
+        body.len(),
+        "oversized request body is forwarded completely unchanged"
+    );
+    assert_eq!(captured.body, body.as_bytes());
+
+    let record = wait_for_jsonl_record(&usage_file).await;
+    assert!(
+        record["reasoning_effort"].is_null(),
+        "oversized mirrored request must record null reasoning_effort"
+    );
+    assert_eq!(record["accounting_quality"], "complete");
+    assert_eq!(record["usage"]["total"], 17);
+}
+
+/// An oversized or control-character-bearing `reasoning.effort` string inside
+/// an otherwise normal-sized request is dropped (`null`) rather than bloating
+/// or polluting `usage.jsonl`, while forwarding and metering stay unchanged.
+#[tokio::test]
+async fn oversized_or_control_char_reasoning_effort_is_dropped_while_forwarding_unchanged() {
+    let upstream = FakeUpstream::default();
+    let fake_app = Router::new()
+        .route("/responses", post(canned_upstream_handler))
+        .with_state(upstream.clone());
+    let upstream_url = spawn(fake_app).await;
+
+    let usage_dir = tempfile::TempDir::new().unwrap();
+    let usage_file = usage_dir.path().join("usage.jsonl");
+    let machine_keys =
+        BTreeMap::from([(TEST_METER_KEY_DIGEST.to_string(), String::from("machine-a"))]);
+    let gateway = Gateway::for_tests(
+        reqwest::Url::parse(&upstream_url).expect("fake upstream url"),
+        machine_keys,
+        &usage_file,
+    );
+    let gateway_url = spawn(gateway.router()).await;
+
+    let oversized_effort = "a".repeat(256);
+    let payloads = [
+        format!(
+            r#"{{"model":"synthetic-model-001","reasoning":{{"effort":"{oversized_effort}"}}}}"#
+        ),
+        r#"{"model":"synthetic-model-001","reasoning":{"effort":"high\nmalicious"}}"#.to_string(),
+    ];
+
+    let client = reqwest::Client::new();
+    for payload in &payloads {
+        upstream.queue.lock().unwrap().push(CannedResponse {
+            status: StatusCode::OK,
+            headers: vec![("content-type".to_string(), "text/event-stream".to_string())],
+            body: STREAMING_RESPONSE_FIXTURE.as_bytes().to_vec(),
+        });
+
+        let response = client
+            .post(format!("{gateway_url}/v1/responses"))
+            .header("x-meter-key", "test-meter-key-machine-a")
+            .body(payload.clone())
+            .send()
+            .await
+            .expect("caller reaches gateway");
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response.bytes().await.expect("gateway response body");
+    }
+
+    let records = wait_for_jsonl_records(&usage_file, 2).await;
+    assert_eq!(records.len(), 2);
+    for record in &records {
+        assert!(
+            record["reasoning_effort"].is_null(),
+            "invalid reasoning_effort must be recorded as null"
+        );
+        assert_eq!(record["accounting_quality"], "complete");
+        assert_eq!(record["usage"]["total"], 17);
+    }
+
+    let captured = upstream.captured.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0].body, payloads[0].as_bytes());
+    assert_eq!(captured[1].body, payloads[1].as_bytes());
+}
+
 /// A synthetic Responses SSE terminal event under a body labeled
 /// `application/json` (issue #20): the real Codex Responses client feeds the
 /// response byte stream to its SSE parser regardless of the upstream

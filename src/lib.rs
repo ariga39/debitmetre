@@ -436,13 +436,10 @@ async fn route_v1(gateway: Gateway, req: Request<Body>) -> Response {
                     // Read the mirrored request fact at finalization: in the
                     // normal accepted flow the request body completes before
                     // the terminal response, so the mirror is parsed once here
-                    // and the declared effort is attached to whichever terminal
-                    // record this lifecycle produces (issue #36).
-                    let reasoning_effort = effort_observer.as_ref().and_then(|observer| {
-                        let mut observer = observer.lock().unwrap();
-                        observer.finish();
-                        observer.effort()
-                    });
+                    // off the Tokio worker thread and the declared effort is
+                    // attached to whichever terminal record this lifecycle
+                    // produces (issue #36).
+                    let reasoning_effort = finalize_reasoning_effort(effort_observer).await;
                     record_audit(
                         &audit,
                         &machine_id,
@@ -477,11 +474,7 @@ async fn route_v1(gateway: Gateway, req: Request<Body>) -> Response {
                 // fully mirrored before the transport failed; a body the
                 // connection failed before reading is unobserved and carries no
                 // effort (issue #36).
-                record.reasoning_effort = declared_effort.as_ref().and_then(|observer| {
-                    let mut observer = observer.lock().unwrap();
-                    observer.finish();
-                    observer.effort()
-                });
+                record.reasoning_effort = finalize_reasoning_effort(declared_effort).await;
                 gateway.audit.try_record(AuditLine::Request(record));
             }
             tracing::error!(
@@ -494,6 +487,23 @@ async fn route_v1(gateway: Gateway, req: Request<Body>) -> Response {
             (StatusCode::BAD_GATEWAY, "upstream unreachable").into_response()
         }
     }
+}
+
+/// Finalize the mirrored request observer off the Tokio worker thread so
+/// decoding up to the bounded mirror ceiling never stalls async request
+/// forwarding.
+async fn finalize_reasoning_effort(
+    observer: Option<Arc<StdMutex<RequestEffort>>>,
+) -> Option<String> {
+    let observer = observer?;
+    tokio::task::spawn_blocking(move || {
+        let mut observer = observer.lock().unwrap();
+        observer.finish();
+        observer.effort()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Record the canonical audit line for an accepted request at its terminal
