@@ -62,6 +62,8 @@ Request headers follow an explicit stripping policy that prioritizes compatibili
   in order within its optional `stream_id`. Completed and incomplete events
   carry the same usage fields as SSE. Pending turns end as client cancellations
   or upstream interruptions when the corresponding peer disconnects.
+  Pending turns retain the observed model and quota evidence with `usage=null`
+  and `metering_error=missing_usage`.
 
 ## 3. Authentication and machine identity
 
@@ -156,7 +158,12 @@ never produces it.
 
 Scenario mapping:
 
-- The upstream returns any HTTP response (including 4xx/5xx): pass it through unchanged and record `upstream_status` with the corresponding outcome
+- A successful WebSocket upgrade is audited per turn. A failed upstream handshake
+  produces one request record. A rejected handshake is passed through with
+  `upstream_error`. An invalid or unusable 101 produces a local 502 with
+  `upstream_error` and `upstream_status=101`. No upstream response means
+  `transport_error` with a null status.
+- The upstream returns any ordinary HTTP response (including 4xx/5xx): pass it through unchanged and record `upstream_status` with the corresponding outcome
   (non-2xx records `upstream_error`).
 - Connection/DNS/TLS and other transport failures without an HTTP response: the gateway generates a safe 502
   and records `transport_error` (`upstream_status=null` in this case).

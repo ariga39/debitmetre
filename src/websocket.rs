@@ -33,16 +33,30 @@ pub(super) async fn upgrade(
     request
         .headers_mut()
         .remove(header::SEC_WEBSOCKET_EXTENSIONS);
+    let failed_handshake = |status: Option<StatusCode>, quota| {
+        let mut record = AuditRecord::new(
+            machine_id.clone(),
+            Operation::Response,
+            account_hash.clone(),
+        );
+        record.upstream_status = status.map(|s| s.as_u16());
+        record.outcome = if status.is_some() {
+            Outcome::UpstreamError
+        } else {
+            Outcome::TransportError
+        };
+        tracing::warn!(status = record.upstream_status, outcome = ?record.outcome, "upstream WebSocket handshake failed");
+        write_audit(&audit, record, quota);
+    };
     let Ok(upstream) = http.execute(request).await else {
+        failed_handshake(None, QuotaObservation::default());
         return StatusCode::BAD_GATEWAY.into_response();
     };
     let headers = upstream.headers();
-    tracing::info!(
-        status = upstream.status().as_u16(),
-        "upstream WebSocket handshake"
-    );
+    let status = upstream.status();
+    let mut quota = QuotaObservation::from_headers(headers);
     let nominated = connection_nominated_headers(headers);
-    let switching = upstream.status() == StatusCode::SWITCHING_PROTOCOLS;
+    let switching = status == StatusCode::SWITCHING_PROTOCOLS;
     if switching
         && (!nominated.contains(&header::UPGRADE)
             || !headers
@@ -52,10 +66,11 @@ pub(super) async fn upgrade(
                 != response.headers().get(header::SEC_WEBSOCKET_ACCEPT)
             || headers.contains_key(header::SEC_WEBSOCKET_EXTENSIONS))
     {
+        failed_handshake(Some(status), quota);
         return StatusCode::BAD_GATEWAY.into_response();
     }
     if !switching {
-        response = upstream.status().into_response();
+        response = status.into_response();
     }
     for (name, value) in headers {
         if !response_header_is_stripped(name, &nominated) && name != header::SEC_WEBSOCKET_ACCEPT {
@@ -63,6 +78,7 @@ pub(super) async fn upgrade(
         }
     }
     if !switching {
+        failed_handshake(Some(status), quota);
         *response.body_mut() = Body::from_stream(upstream.bytes_stream());
         return response;
     }
@@ -70,10 +86,11 @@ pub(super) async fn upgrade(
         .get("openai-model")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let mut quota = QuotaObservation::from_headers(headers);
     let Ok(server) = upstream.upgrade().await else {
+        failed_handshake(Some(status), quota);
         return StatusCode::BAD_GATEWAY.into_response();
     };
+    tracing::info!(status = status.as_u16(), "upstream WebSocket handshake");
     let client = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
         let Ok(client) = client.await else { return };
@@ -133,7 +150,8 @@ pub(super) async fn upgrade(
                 }
             }
         };
-        for turn in pending.into_values().flatten() {
+        for mut turn in pending.into_values().flatten() {
+            turn.parser.interrupt_websocket();
             finish(turn, disconnected);
         }
     });

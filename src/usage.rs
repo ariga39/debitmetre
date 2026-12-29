@@ -652,6 +652,13 @@ impl StreamUsageParser {
         }
     }
 
+    pub(crate) fn interrupt_websocket(&mut self) {
+        self.parsed = Some(ParsedBody::interrupted(
+            self.header_model.take(),
+            std::mem::take(&mut self.header_quota),
+        ));
+    }
+
     pub(crate) fn websocket_event(&mut self, event: &serde_json::Value) -> Option<Outcome> {
         if let Some(update) = quota_event_from_value(event, Utc::now()) {
             self.header_quota.merge(update);
@@ -717,6 +724,21 @@ impl StreamUsageParser {
             .as_ref()
             .map(|parsed| parsed.audit.clone())
             .unwrap_or_default()
+    }
+}
+
+impl ParsedBody {
+    fn interrupted(model: Option<String>, quota: QuotaObservation) -> Self {
+        Self {
+            audit: AuditResult {
+                model,
+                metering_error: Some(MeteringError::MissingUsage),
+                quota,
+                ..AuditResult::default()
+            },
+            terminal_seen: false,
+            incomplete: false,
+        }
     }
 }
 
@@ -840,17 +862,7 @@ async fn parse_mirror(
     // classifies the outcome as `upstream_interrupted`, and no terminal usage
     // exists to record.
     if !events.is_empty() {
-        return ParsedBody {
-            audit: AuditResult {
-                model: header_model.clone(),
-                quality: AccountingQuality::Unavailable,
-                metering_error: Some(MeteringError::MissingUsage),
-                quota,
-                ..AuditResult::default()
-            },
-            terminal_seen: false,
-            incomplete: false,
-        };
+        return ParsedBody::interrupted(header_model.clone(), quota);
     }
 
     // No SSE data event was observed: the body never framed as SSE, so it is
