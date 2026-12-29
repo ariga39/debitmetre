@@ -530,7 +530,7 @@ fn record_audit(
     parser: &StreamUsageParser,
     reasoning_effort: Option<String>,
 ) {
-    let mut record = AuditRecord::new(machine_id.to_string(), operation, account_hash.clone());
+    let mut record = AuditRecord::new(machine_id.to_string(), operation, account_hash);
     record.upstream_status = Some(upstream_status);
     record.reasoning_effort = reasoning_effort;
     record.outcome = if !is_success {
@@ -567,21 +567,27 @@ fn record_audit(
         record.accounting_quality = AccountingQuality::Unavailable;
         record.metering_error = None;
     }
-    let request_event_id = record.event_id.clone();
-    audit.try_record(AuditLine::Request(record));
+    write_audit(audit, record, quota_evidence);
+}
+
+fn write_audit(audit: &usage::AuditWriter, record: AuditRecord, quota_evidence: QuotaObservation) {
     // A separate allowlisted observation carries only genuinely observed weekly
     // quota evidence. It is linked to the request record above and never alters
     // the request's token accounting (DESIGN.md §5.1).
     let weekly_observed_at = quota_evidence.weekly_observed_at();
-    if let Some(weekly) = quota_evidence.weekly {
+    let quota = quota_evidence.weekly.map(|weekly| {
         let mut quota = QuotaRecord::new(
-            machine_id.to_string(),
-            account_hash,
-            request_event_id,
+            record.machine_id.clone(),
+            record.account_hash.clone(),
+            record.event_id.clone(),
             weekly_observed_at,
             weekly,
         );
         quota.credits = quota_evidence.credits;
+        quota
+    });
+    audit.try_record(AuditLine::Request(record));
+    if let Some(quota) = quota {
         audit.try_record(AuditLine::Quota(quota));
     }
 }

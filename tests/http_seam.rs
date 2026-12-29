@@ -3922,9 +3922,54 @@ async fn websocket_meters_each_create_before_disconnect_and_finalizes_pending_tu
     socket.close(None).await.unwrap();
     let rows = wait_for_jsonl_records(&path, 3).await;
     assert_eq!(rows[2]["outcome"], "client_cancelled");
+    assert_eq!(rows[2]["metering_error"], "missing_usage");
     assert!(!std::fs::read_to_string(path)
         .unwrap()
         .contains("private prompt"));
+}
+
+#[tokio::test]
+async fn websocket_interruption_retains_model_and_linked_quota() {
+    use axum::extract::{ws::Message, WebSocketUpgrade};
+    use futures_util::SinkExt;
+    let app = Router::new().route("/backend/responses", any(|ws: WebSocketUpgrade| async move {
+        let mut response = ws.on_upgrade(|mut socket| async move {
+            socket.recv().await.unwrap().unwrap();
+            let event = r#"{"type":"codex.rate_limits","rate_limits":{"secondary":{"used_percent":43,"window_minutes":10080}},"credits":{"has_credits":true,"unlimited":false,"balance":"3.25"}}"#;
+            socket.send(Message::Text(event.into())).await.unwrap();
+            socket.send(Message::Close(None)).await.unwrap();
+        });
+        for (name, value) in [
+            ("openai-model", "synthetic-model"),
+            ("x-codex-secondary-used-percent", "42"),
+            ("x-codex-secondary-window-minutes", "10080"),
+        ] {
+            response.headers_mut().insert(name, value.parse().unwrap());
+        }
+        response
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let url = websocket_gateway(app, dir.path()).await;
+    let (mut socket, _) = tokio_tungstenite::connect_async(websocket_request(&url))
+        .await
+        .unwrap();
+    socket
+        .send(r#"{"type":"response.create"}"#.into())
+        .await
+        .unwrap();
+    assert!(socket.next().await.unwrap().unwrap().is_text());
+    assert!(socket.next().await.unwrap().unwrap().is_close());
+    let path = dir.path().join("usage.jsonl");
+    let request = wait_for_jsonl_record(&path).await;
+    assert_eq!(request["outcome"], "upstream_interrupted");
+    assert_eq!(request["model"], "synthetic-model");
+    assert_eq!(request["metering_error"], "missing_usage");
+    assert!(request["usage"].is_null());
+    let rows = wait_for_jsonl_records(&path, 2).await;
+    assert_eq!(rows[1]["kind"], "quota");
+    assert_eq!(rows[1]["request_event_id"], request["event_id"]);
+    assert_eq!(rows[1]["weekly"]["used_percent"], 43.0);
+    assert_eq!(rows[1]["credits"]["balance"], 3.25);
 }
 
 #[tokio::test]
@@ -3949,6 +3994,52 @@ async fn websocket_preserves_upstream_handshake_rejection() {
     assert_eq!(response.status(), 426);
     assert_eq!(response.headers()["x-request-id"], "synthetic");
     assert_eq!(response.body().as_deref(), Some(b"use HTTP".as_slice()));
+    let row = wait_for_jsonl_record(&dir.path().join("usage.jsonl")).await;
+    assert_eq!(row["machine_id"], "machine-a");
+    assert_eq!(row["operation"], "response");
+    assert_eq!(row["outcome"], "upstream_error");
+    assert_eq!(row["upstream_status"], 426);
+    assert!(row["usage"].is_null());
+}
+
+#[tokio::test]
+async fn websocket_bad_gateway_records_whether_upstream_responded() {
+    for invalid_upgrade in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            while !buf.ends_with(b"\r\n\r\n") {
+                buf.push(stream.read_u8().await.unwrap());
+            }
+            if invalid_upgrade {
+                stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: invalid\r\n\r\n").await.unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.jsonl");
+        let gateway = Gateway::for_tests(
+            format!("http://{addr}/").parse().unwrap(),
+            BTreeMap::from([(TEST_METER_KEY_DIGEST.to_string(), "machine-a".into())]),
+            &path,
+        );
+        let url = spawn(gateway.router()).await;
+        let result = tokio_tungstenite::connect_async(websocket_request(&url)).await;
+        assert!(
+            matches!(result, Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status() == 502)
+        );
+        let row = wait_for_jsonl_record(&path).await;
+        assert_eq!(row["operation"], "response");
+        assert!(row["usage"].is_null());
+        if invalid_upgrade {
+            assert_eq!(row["outcome"], "upstream_error");
+            assert_eq!(row["upstream_status"], 101);
+        } else {
+            assert_eq!(row["outcome"], "transport_error");
+            assert!(row["upstream_status"].is_null());
+        }
+    }
 }
 
 #[tokio::test]

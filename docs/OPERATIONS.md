@@ -127,7 +127,10 @@ Keep the HTTPS base URL for WebSocket-capable Codex clients. Configure any edge
 proxy to pass HTTP/1.1 Upgrade and Connection headers on GET /v1/responses
 and allow long-lived connections. Each response.create on a reused socket
 has its own request record with upstream_status 101. A rejected handshake
-returns the upstream HTTP response without starting a turn.
+returns the upstream HTTP response without starting a turn. Each failed upstream
+handshake contributes one unmetered request to coverage. For a gateway-generated
+502, a null upstream status indicates a transport failure, while 101 indicates
+that the upstream upgrade could not be used.
 
 The gateway does not manage OAuth: `requires_openai_auth = true` lets Codex use
 its existing ChatGPT authentication for its own login flow, while the gateway
