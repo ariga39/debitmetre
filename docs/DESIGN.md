@@ -56,6 +56,12 @@ Request headers follow an explicit stripping policy that prioritizes compatibili
 - Stripped: hop-by-hop headers, `Host`, proxy-chain headers, `Cookie`, all `X-Meter-*`.
 - Preserved and passed through: `Authorization`, `ChatGPT-Account-ID`, and unknown Codex-specific headers.
 - Responses: hop-by-hop headers are stripped; everything else is passed through unchanged.
+- For authenticated `GET /v1/responses` WebSocket upgrades, each leg negotiates
+  HTTP/1.1 Upgrade without compression. The gateway validates the upstream 101
+  before switching protocols. It forwards messages and meters each `response.create`
+  in order within its optional `stream_id`. Completed and incomplete events
+  carry the same usage fields as SSE. Pending turns end as client cancellations
+  or upstream interruptions when the corresponding peer disconnects.
 
 ## 3. Authentication and machine identity
 

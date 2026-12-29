@@ -33,12 +33,15 @@ Point a Codex client at the gateway as its model provider by adding a persistent
 name = "debitmetre"
 base_url = "https://gateway.example.com/v1"
 wire_api = "responses"
+supports_websockets = true
 requires_openai_auth = true
 http_headers = { "X-Meter-Key" = "REPLACE-WITH-A-REAL-METER-KEY" }
 ```
 
 - Replace the placeholder `X-Meter-Key` value with the actual meter key your
   gateway operator issued for this machine; it is not a real key.
+- Keep the HTTPS base URL. If an edge proxy fronts the gateway, enable HTTP/1.1
+  WebSocket upgrades on `/v1/responses`. HTTP and SSE remain available.
 - Protect the config file from other local users:
 
   ```sh

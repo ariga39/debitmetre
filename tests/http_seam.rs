@@ -3792,3 +3792,222 @@ async fn healthz_returns_200_without_authentication_and_rejects_other_methods() 
         "wrong method on a known path returns 405 and is never forwarded"
     );
 }
+
+fn websocket_request(url: &str) -> axum::http::Request<()> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = format!("{}/v1/responses?test=1", url.replace("http:", "ws:"))
+        .into_client_request()
+        .unwrap();
+    for (name, value) in [
+        ("x-meter-key", "test-meter-key-machine-a"),
+        ("authorization", "Bearer synthetic"),
+        ("openai-beta", "responses_websockets=2026-02-06"),
+        ("cookie", "private"),
+    ] {
+        req.headers_mut().insert(name, value.parse().unwrap());
+    }
+    req
+}
+
+async fn websocket_gateway(app: Router, dir: &std::path::Path) -> String {
+    let url = spawn(app).await;
+    let gateway = Gateway::for_tests(
+        format!("{url}/backend/").parse().unwrap(),
+        BTreeMap::from([(TEST_METER_KEY_DIGEST.to_string(), "machine-a".into())]),
+        dir.join("usage.jsonl"),
+    );
+    spawn(gateway.router()).await
+}
+
+#[tokio::test]
+async fn websocket_preserves_codex_handshake_and_messages() {
+    use axum::extract::WebSocketUpgrade;
+    use futures_util::SinkExt;
+    let app = Router::new().route(
+        "/backend/responses",
+        any(
+            |ws: WebSocketUpgrade, headers: HeaderMap, uri: axum::http::Uri| async move {
+                assert_eq!(uri.query(), Some("test=1"));
+                assert_eq!(headers["authorization"], "Bearer synthetic");
+                assert_eq!(headers["openai-beta"], "responses_websockets=2026-02-06");
+                assert!(!headers.contains_key("x-meter-key"));
+                assert!(!headers.contains_key("cookie"));
+                let mut response = ws.on_upgrade(|mut socket| async move {
+                    while let Some(Ok(message)) = socket.recv().await {
+                        if socket.send(message).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                response
+                    .headers_mut()
+                    .insert("x-codex-turn-state", "synthetic".parse().unwrap());
+                response
+            },
+        ),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let url = websocket_gateway(app, dir.path()).await;
+    let mut denied = websocket_request(&url);
+    denied.headers_mut().remove("x-meter-key");
+    assert!(
+        matches!(tokio_tungstenite::connect_async(denied).await,Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status()==401)
+    );
+    let (mut socket, response) = tokio_tungstenite::connect_async(websocket_request(&url))
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["x-codex-turn-state"], "synthetic");
+    for message in [
+        r#"{"type":"response.create","input":[]}"#,
+        r#"{"type":"response.cancel"}"#,
+    ] {
+        socket.send(message.into()).await.unwrap();
+        assert_eq!(
+            socket.next().await.unwrap().unwrap().into_text().unwrap(),
+            message
+        );
+    }
+}
+
+#[tokio::test]
+async fn websocket_meters_each_create_before_disconnect_and_finalizes_pending_turns() {
+    use axum::extract::{ws::Message, WebSocketUpgrade};
+    use futures_util::SinkExt;
+    let app = Router::new().route(
+        "/backend/responses",
+        any(|ws: WebSocketUpgrade| async move {
+            ws.on_upgrade(|mut socket| async move {
+                let completed = STREAMING_RESPONSE_FIXTURE
+                    .lines()
+                    .nth(1)
+                    .unwrap()
+                    .strip_prefix("data: ")
+                    .unwrap();
+                for reply in [
+                    completed,
+                    r#"{"type":"response.incomplete","response":{"model":"second"}}"#,
+                    r#"{"type":"response.created"}"#,
+                ] {
+                    socket.recv().await.unwrap().unwrap();
+                    socket.send(Message::Text(reply.into())).await.unwrap();
+                }
+                socket.recv().await;
+            })
+        }),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let url = websocket_gateway(app, dir.path()).await;
+    let (mut socket, _) = tokio_tungstenite::connect_async(websocket_request(&url))
+        .await
+        .unwrap();
+    for request in [
+        r#"{"type":"response.create","reasoning":{"effort":"high"},"input":"private prompt"}"#,
+        r#"{"type":"response.create","previous_response_id":"resp-synthetic-01"}"#,
+        r#"{"type":"response.create"}"#,
+    ] {
+        socket.send(request.into()).await.unwrap();
+        socket.next().await.unwrap().unwrap();
+    }
+    let path = dir.path().join("usage.jsonl");
+    let rows = wait_for_jsonl_records(&path, 2).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["machine_id"], "machine-a");
+    assert_eq!(rows[0]["usage"]["input_total"], 12);
+    assert_eq!(rows[0]["reasoning_effort"], "high");
+    assert_eq!(rows[0]["outcome"], "completed");
+    assert_eq!(rows[1]["outcome"], "incomplete");
+    assert_eq!(rows[1]["model"], "second");
+    assert!(rows[1]["reasoning_effort"].is_null());
+    assert!(rows[1]["usage"].is_null());
+    socket.close(None).await.unwrap();
+    let rows = wait_for_jsonl_records(&path, 3).await;
+    assert_eq!(rows[2]["outcome"], "client_cancelled");
+    assert!(!std::fs::read_to_string(path)
+        .unwrap()
+        .contains("private prompt"));
+}
+
+#[tokio::test]
+async fn websocket_preserves_upstream_handshake_rejection() {
+    let app = Router::new().route(
+        "/backend/responses",
+        any(|| async {
+            (
+                StatusCode::UPGRADE_REQUIRED,
+                [("x-request-id", "synthetic")],
+                "use HTTP",
+            )
+        }),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let url = websocket_gateway(app, dir.path()).await;
+    let Err(tokio_tungstenite::tungstenite::Error::Http(response)) =
+        tokio_tungstenite::connect_async(websocket_request(&url)).await
+    else {
+        panic!("expected an HTTP rejection");
+    };
+    assert_eq!(response.status(), 426);
+    assert_eq!(response.headers()["x-request-id"], "synthetic");
+    assert_eq!(response.body().as_deref(), Some(b"use HTTP".as_slice()));
+}
+
+#[tokio::test]
+#[ignore = "requires a signed-in Codex CLI and consumes real upstream tokens"]
+async fn real_codex_websocket() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.jsonl");
+    let gateway = Gateway::production(
+        BTreeMap::from([(TEST_METER_KEY_DIGEST.to_string(), "machine-a".into())]),
+        &path,
+    )
+    .unwrap();
+    let url = spawn(gateway.router()).await;
+    let mut command = tokio::process::Command::new("codex");
+    command
+        .stdin(std::process::Stdio::null())
+        .current_dir(dir.path())
+        .kill_on_drop(true)
+        .args([
+            "exec",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--ignore-user-config",
+            "--sandbox",
+            "read-only",
+            "-c",
+            r#"model_provider="debitmetre""#,
+            "-c",
+            r#"model_providers.debitmetre.name="debitmetre""#,
+            "-c",
+            &format!(r#"model_providers.debitmetre.base_url="{url}/v1""#),
+            "-c",
+            r#"model_providers.debitmetre.wire_api="responses""#,
+            "-c",
+            "model_providers.debitmetre.requires_openai_auth=true",
+            "-c",
+            "model_providers.debitmetre.supports_websockets=true",
+            "-c",
+            "model_providers.debitmetre.stream_max_retries=1",
+            "-c",
+            r#"model_providers.debitmetre.http_headers={"X-Meter-Key"="test-meter-key-machine-a"}"#,
+            "Reply with exactly WS_OK. Do not use tools.",
+        ]);
+    let output = tokio::time::timeout(Duration::from_secs(90), command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "Codex exited with {}",
+        output.status
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "WS_OK");
+    wait_for_jsonl_record(&path).await;
+    assert!(
+        read_jsonl(&path).iter().any(|row| row["kind"] == "request"
+            && row["upstream_status"] == 101
+            && row["outcome"] == "completed"
+            && row["usage"]["total"].as_u64().is_some_and(|n| n > 0)),
+        "no metered WebSocket completion (check for HTTP fallback)"
+    );
+}

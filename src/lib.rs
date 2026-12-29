@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 pub mod config;
 pub mod summary;
 mod usage;
+mod websocket;
 
 use usage::{
     AccountingQuality, AuditLine, AuditRecord, Operation, Outcome, QuotaObservation, QuotaRecord,
@@ -313,6 +314,23 @@ async fn route_v1(gateway: Gateway, req: Request<Body>) -> Response {
             continue;
         }
         builder = builder.header(name, value);
+    }
+
+    if path == "/v1/responses"
+        && method == "GET"
+        && req
+            .headers()
+            .get(header::UPGRADE)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
+    {
+        return websocket::upgrade(
+            req,
+            builder,
+            gateway.audit,
+            machine_id.clone(),
+            account_hash,
+        )
+        .await;
     }
 
     let request_body =

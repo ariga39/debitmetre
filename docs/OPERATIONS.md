@@ -111,6 +111,7 @@ Point a Codex client at the gateway as its model provider with a persistent
 name = "debitmetre"
 base_url = "https://gateway.example.com/v1"
 wire_api = "responses"
+supports_websockets = true
 requires_openai_auth = true
 http_headers = { "X-Meter-Key" = "REPLACE-WITH-A-REAL-METER-KEY" }
 ```
@@ -121,6 +122,12 @@ this machine, then protect the file from other local users:
 ```sh
 chmod 600 ~/.codex/config.toml
 ```
+
+Keep the HTTPS base URL for WebSocket-capable Codex clients. Configure any edge
+proxy to pass HTTP/1.1 Upgrade and Connection headers on GET /v1/responses
+and allow long-lived connections. Each response.create on a reused socket
+has its own request record with upstream_status 101. A rejected handshake
+returns the upstream HTTP response without starting a turn.
 
 The gateway does not manage OAuth: `requires_openai_auth = true` lets Codex use
 its existing ChatGPT authentication for its own login flow, while the gateway

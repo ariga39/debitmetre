@@ -4,6 +4,16 @@ How to verify a build: the opt-in mock load smoke, the opt-in real-Codex loopbac
 prerequisites, and the process-level test. These are operator/contributor acceptance tools; they do not
 change production behavior.
 
+## Responses WebSocket checks
+
+Run `cargo test --test http_seam websocket` for local fake-upstream tests.
+To verify a real connection, sign in with Codex CLI and run
+`cargo test --test http_seam real_codex_websocket -- --ignored`.
+This sends a short prompt through a temporary loopback gateway to the production
+upstream and consumes tokens. The test requires the expected reply and a
+completed audit record with HTTP status 101 and positive usage. An HTTP fallback
+cannot pass this check.
+
 ## Mock load smoke through the real gateway (opt-in)
 
 `debitmetre smoke` is an operator opt-in load smoke (issue #25): it runs the external
