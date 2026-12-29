@@ -78,5 +78,4 @@ For a system-wide install under an operator-selected supervisor, see [docs/OPERA
 - **[docs/research/community-codex-proxies.md](docs/research/community-codex-proxies.md)** — dated community
   research; historical evidence input only, not current requirements.
 - **[CONTEXT.md](CONTEXT.md)** — project-specific glossary of ubiquitous-language terms.
-- **[AGENTS.md](AGENTS.md)** — collaboration rules (delivery-first behavior-based TDD, issue→PR→merge,
-  public-repo privacy red lines, community reuse).
+- **[AGENTS.md](AGENTS.md)** — gateway testing, repository privacy, runtime scope, and community reuse.
