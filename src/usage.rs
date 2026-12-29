@@ -652,6 +652,27 @@ impl StreamUsageParser {
         }
     }
 
+    pub(crate) fn websocket_event(&mut self, event: &serde_json::Value) -> Option<Outcome> {
+        if let Some(update) = quota_event_from_value(event, Utc::now()) {
+            self.header_quota.merge(update);
+        }
+        let kind = event["type"].as_str()?;
+        let outcome = match kind {
+            "response.completed" | "response.incomplete" => Outcome::Completed,
+            "response.failed" | "error" => Outcome::UpstreamError,
+            "response.cancelled" => Outcome::ClientCancelled,
+            _ => return None,
+        };
+        let (mut audit, _) = parse_response(&event["response"], &self.header_model);
+        audit.quota = std::mem::take(&mut self.header_quota);
+        self.parsed = Some(ParsedBody {
+            audit,
+            terminal_seen: true,
+            incomplete: kind == "response.incomplete",
+        });
+        Some(outcome)
+    }
+
     /// Mirror one forwarded chunk; the pump keeps forwarding bytes unchanged.
     pub(crate) fn push(&mut self, chunk: &[u8]) {
         self.mirror.extend_from_slice(chunk);
@@ -849,13 +870,15 @@ async fn parse_mirror(
 /// `incomplete`; a separate `incomplete_details` object is context, not
 /// lifecycle authority. A body that is not complete JSON records null usage.
 fn parse_json_body(mirror: &[u8], header_model: &Option<String>) -> (AuditResult, bool) {
+    let root = serde_json::from_slice(mirror).unwrap_or_default();
+    parse_response(&root, header_model)
+}
+
+fn parse_response(root: &serde_json::Value, header_model: &Option<String>) -> (AuditResult, bool) {
     let missing = AuditResult {
         quality: AccountingQuality::Unavailable,
         metering_error: Some(MeteringError::MissingUsage),
         ..AuditResult::default()
-    };
-    let Ok(root) = serde_json::from_slice::<serde_json::Value>(mirror) else {
-        return (missing, false);
     };
     let Some(root) = root.as_object() else {
         return (missing, false);
