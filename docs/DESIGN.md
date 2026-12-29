@@ -318,6 +318,3 @@ The following issues do not block specification or test writing, but they do blo
    and the operator gets a safe diagnostic.
 4. The operator can start the gateway on a host using the TOML configuration example,
    check health, and manually switch back to direct connection.
-
-Within each issue, work in vertical red→green slices per behavior (see [AGENTS.md](../AGENTS.md));
-do not split tasks by file or layer.
