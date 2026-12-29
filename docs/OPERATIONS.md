@@ -140,19 +140,26 @@ target/release/debitmetre summary --config ./debitmetre.toml
 The output is a fixed-width table (machine, model, record count, then input, uncached, cache-read,
 cache-write, output, reasoning, and total tokens). Totals sum only the values actually recorded; a counter
 that was never recorded shows `-` and is never invented as 0, and no prices are computed. A second table
-below it breaks the same token totals down by the reasoning effort each request declared (the verbatim
-`reasoning.effort` value); requests that declared no effort are kept in an explicit unlabelled `-` row
-rather than being folded into any specific effort. A final coverage
+below it groups the same token totals by recorded reasoning effort. The unlabelled `-` row includes
+all requests with `reasoning_effort: null`, whether the caller omitted the field or the gateway
+could not record it. A final coverage
 line reports the overall metering coverage of accepted request lifecycles: every valid canonical record
 contributes one accepted lifecycle, and one whose record carries a non-null usage object counts as metered
 (partial usage still counts). An unfinished trailing line left by a process crash is ignored with a warning
 while earlier complete records are still summarized. Warnings go to stderr.
 
-The declared-effort observation reads a JSON request body for the single `reasoning.effort` string. It
-decodes a private copy for the supported request encodings — none/`identity` and `zstd` (which the Codex
-client enables) — while forwarding the original bytes and `Content-Encoding` header unchanged. Any other or
-layered encoding, or a body not received before an early failure/cancel, leaves the effort unobserved and
-recorded as `null` (never invented).
+For metered HTTP requests, the gateway records `reasoning.effort` verbatim from a private copy of
+the JSON body. Even a successful request can appear in the `-` row. The gateway records `null` when
+any of the following applies:
+
+- The body exceeds 4 MiB as received, or a `zstd` body exceeds 4 MiB after decompression.
+- The decoded effort string exceeds 64 UTF-8 bytes or contains an ASCII control character
+  (U+0000–U+001F or U+007F).
+- The body is incomplete, cannot be decoded, or lacks a valid effort string. Supported encodings
+  are no encoding, `identity`, and `zstd`. Layered encodings are unsupported.
+
+These limits affect only effort observation. The gateway forwards the original bytes and
+`Content-Encoding` unchanged and continues to meter token usage.
 
 The summary is a local read of the audit file; it does not calculate prices, equivalent cost, or daily
 billing reports.

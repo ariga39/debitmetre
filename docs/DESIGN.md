@@ -76,8 +76,9 @@ Request headers follow an explicit stripping policy that prioritizes compatibili
 ## 4. Metering and token accounting
 
 - The request body is forwarded directly as an opaque stream: no decompression, no transformation, no caching. The sole exception is a transient mirror used to read the one declared-effort annotation below; the forwarded bytes are unchanged and streaming is not buffered.
-- The caller-declared reasoning effort (Responses request field `reasoning.effort`) is recorded verbatim in the request's canonical record (issue #36). It is an annotation on the token facts only: it must not change metering, lifecycle classification, `accounting_quality`, streaming, forwarding, or any existing counter. The observer mirrors the forwarded request bytes while they stream, decodes a private copy according to the request's `Content-Encoding`, and parses it exactly once at lifecycle finalization; only the effort string is retained, never prompt, completion, or body content. Forwarding is untouched: the original bytes and the `Content-Encoding` header are passed upstream unchanged.
-- Effort observation supports the encodings the supported flows actually use: none/`identity` (the documented custom-provider setup, and the real E2E) and `zstd` (which the Codex Responses client enables for its own backend). Any other or layered encoding is **unobserved** and recorded `null` rather than guessed at. A body that is genuinely not received — an early upstream failure or a cancellation that ends the lifecycle before the request body completes — is likewise unobserved and recorded `null`; the gateway never delays or prereads the forwarded stream to recover bytes it did not receive. `null` is never an invented, default-filled, or model-inferred effort.
+- For metered HTTP requests, the gateway reads `reasoning.effort` from a private copy of the request body (issue #36). It forwards the original bytes and `Content-Encoding` unchanged. The observation limits affect only this annotation. They do not limit request size, change the outcome, or affect token counts or `accounting_quality`.
+- The observer accepts bodies with no content encoding, `identity`, or `zstd`. It stops copying and discards the mirror if the body on the wire exceeds 4 MiB. For `zstd`, the decompressed body must also fit within 4 MiB.
+- The gateway records the decoded effort string verbatim if it occupies at most 64 UTF-8 bytes and contains no ASCII control characters (U+0000–U+001F or U+007F). It records `null` if any limit is exceeded, a control character is present, the encoding is unsupported or layered, or the body is incomplete, undecodable, or lacks a valid effort string. This applies even when the upstream receives the entire request.
 - `model` is the valid `openai-model` response header when present (the pinned Codex client reports it as its server model); the terminal-body `model` is only the fallback. If neither is available, record null, which does not affect forwarding.
 - Input tokens use a mutually exclusive accounting basis:
 
@@ -139,7 +140,7 @@ Schema (canonical, allowlist-based):
 | `accounting_quality` | `complete \| partial \| inconsistent \| unavailable` |
 | `account_hash` | Lowercase hexadecimal SHA-256 of the forwarded `ChatGPT-Account-ID` header value bytes, without salt. Null unless a single nonempty value is forwarded. |
 | `metering_error` | `null \| missing_usage \| malformed_usage \| event_too_large` |
-| `reasoning_effort` | `null \| string` — the caller-declared `reasoning.effort` verbatim; `null` when unobserved, never invented (issue #36) |
+| `reasoning_effort` | `null \| string` — the observed `reasoning.effort` verbatim, or `null` if absent or unobserved under §4, including body and string limits. The summary groups all `null` values in the unlabelled `-` row. |
 | `usage` | `null` or object `{input_total, uncached, cache_read, cache_write, output_total, reasoning, total}`, each number may be null |
 
 `reasoning_effort` (#36) and `account_hash` (#38) are additive fields in schema version 1. When reading an older record that omits either field, the reader treats that field as `null`.
@@ -204,8 +205,8 @@ than stored. Weekly evidence from a non-2xx upstream response (for example a 429
 
 `debitmetre summary` reads the configured usage file and aggregates the recorded token facts by machine and
 model, reporting the overall metering coverage of accepted request lifecycles. It also presents the same
-token facts grouped by the declared `reasoning_effort`; records that declared no effort stay in an explicit
-unlabelled row and are never attributed to a specific effort. It is a local offline read of
+token facts grouped by the recorded `reasoning_effort`. The unlabelled `-` row includes both missing
+and unobserved efforts, including values excluded by the limits in §4. The summary is a local offline read of
 the audit: it never computes prices, equivalent cost, or daily billing reports. Totals sum only recorded
 values; a counter never recorded renders as missing, never as an invented 0. Coverage is the share of
 accepted request lifecycles whose record carries a non-null usage object (partial usage still counts).
