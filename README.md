@@ -60,9 +60,10 @@ traffic under `/v1` is forwarded (including Codex model discovery on
 target/release/debitmetre summary --config ./debitmetre.toml
 ```
 
-The summary aggregates the recorded token facts by machine and model, and by the declared reasoning effort
-(with a request that declared none kept in an unlabelled row), and reports the overall metering coverage of
-accepted request lifecycles. It does not calculate prices, equivalent cost, or daily billing.
+The summary groups token facts by machine and model, then by recorded reasoning effort. The unlabelled
+`-` row includes both omitted efforts and those the gateway could not observe under the
+[observation limits](docs/OPERATIONS.md). The summary also reports metering coverage across accepted
+requests. It does not calculate prices, equivalent cost, or daily billing.
 For a system-wide install under an operator-selected supervisor, see [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 ## Documentation
