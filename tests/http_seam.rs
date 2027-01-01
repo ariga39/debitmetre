@@ -4043,6 +4043,238 @@ async fn websocket_bad_gateway_records_whether_upstream_responded() {
 }
 
 #[tokio::test]
+async fn websocket_bounds_pending_turns_and_discards_oversized_effort() {
+    use axum::extract::WebSocketUpgrade;
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::{protocol::frame::coding::CloseCode, Message};
+
+    let upstream_received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let upstream_counter = Arc::clone(&upstream_received);
+    let app = Router::new().route(
+        "/backend/responses",
+        any(move |ws: WebSocketUpgrade| {
+            let counter = Arc::clone(&upstream_counter);
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(msg)) = socket.recv().await {
+                        if matches!(msg, axum::extract::ws::Message::Text(_)) {
+                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                })
+            }
+        }),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.jsonl");
+    let url = websocket_gateway(app, dir.path()).await;
+    let (mut socket, _) = tokio_tungstenite::connect_async(websocket_request(&url))
+        .await
+        .unwrap();
+
+    let oversized_effort = format!("DEBITMETRE_WS_PENDING_MARKER_{}", "A".repeat(32_768));
+    for i in 0..500 {
+        let msg = serde_json::json!({
+            "type": "response.create",
+            "stream_id": format!("stream-{i}"),
+            "reasoning": { "effort": oversized_effort },
+        })
+        .to_string();
+        if socket.send(Message::Text(msg)).await.is_err() {
+            break;
+        }
+    }
+    let _ = socket.close(None).await;
+
+    let mut saw_policy_close = false;
+    while let Ok(Some(frame)) = tokio::time::timeout(Duration::from_secs(2), socket.next()).await {
+        match frame {
+            Ok(Message::Close(Some(cf))) if cf.code == CloseCode::Policy => {
+                saw_policy_close = true;
+                break;
+            }
+            Ok(Message::Close(_)) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    assert!(
+        saw_policy_close,
+        "gateway should close with CloseCode::Policy when pending turn cap is exceeded"
+    );
+
+    let _ = wait_for_jsonl_records(&path, 64).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let rows = read_jsonl(&path);
+    assert_eq!(
+        rows.len(),
+        64,
+        "pending turn cap must bound flushed records to 64 instead of 500"
+    );
+    assert!(
+        upstream_received.load(std::sync::atomic::Ordering::SeqCst) <= 64,
+        "excess response.create frames past the cap must not be forwarded upstream"
+    );
+    for row in &rows {
+        assert_eq!(row["outcome"], "client_cancelled");
+        assert!(
+            row["reasoning_effort"].is_null(),
+            "oversized reasoning.effort must be discarded as null"
+        );
+    }
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !raw.contains("DEBITMETRE_WS_PENDING_MARKER_"),
+        "oversized reasoning.effort marker must never be written to usage.jsonl"
+    );
+    assert!(
+        raw.len() < 64 * 1024,
+        "usage.jsonl must stay bounded in size, got {} bytes",
+        raw.len()
+    );
+}
+
+#[tokio::test]
+async fn websocket_handles_oversized_stream_id_and_preserves_normal_turns() {
+    use axum::extract::{ws::Message, WebSocketUpgrade};
+    use futures_util::SinkExt;
+
+    let completed_base: serde_json::Value = serde_json::from_str(
+        STREAMING_RESPONSE_FIXTURE
+            .lines()
+            .nth(1)
+            .unwrap()
+            .strip_prefix("data: ")
+            .unwrap(),
+    )
+    .unwrap();
+
+    let app = Router::new().route(
+        "/backend/responses",
+        any(move |ws: WebSocketUpgrade| {
+            let completed_base = completed_base.clone();
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(Message::Text(text))) = socket.recv().await {
+                        let req: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        let mut reply = completed_base.clone();
+                        if let Some(id) = req.get("stream_id") {
+                            reply["stream_id"] = id.clone();
+                        }
+                        socket.send(Message::Text(reply.to_string())).await.unwrap();
+                    }
+                })
+            }
+        }),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.jsonl");
+    let url = websocket_gateway(app, dir.path()).await;
+    let (mut socket, _) = tokio_tungstenite::connect_async(websocket_request(&url))
+        .await
+        .unwrap();
+
+    let oversized_stream_id = "s".repeat(512);
+    let oversized_effort = "e".repeat(256);
+    let requests = [
+        serde_json::json!({
+            "type": "response.create",
+            "stream_id": "stream-normal",
+            "reasoning": { "effort": "high" },
+        }),
+        serde_json::json!({
+            "type": "response.create",
+            "stream_id": oversized_stream_id,
+            "reasoning": { "effort": oversized_effort },
+        }),
+        serde_json::json!({
+            "type": "response.create",
+            "reasoning": { "effort": "low" },
+        }),
+    ];
+
+    for req in &requests {
+        socket.send(req.to_string().into()).await.unwrap();
+        let reply = socket.next().await.unwrap().unwrap();
+        assert!(reply.is_text());
+    }
+
+    let rows = wait_for_jsonl_records(&path, 3).await;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["outcome"], "completed");
+    assert_eq!(rows[0]["reasoning_effort"], "high");
+    assert_eq!(rows[0]["usage"]["input_total"], 12);
+    assert_eq!(rows[1]["outcome"], "completed");
+    assert!(rows[1]["reasoning_effort"].is_null());
+    assert_eq!(rows[1]["usage"]["input_total"], 12);
+    assert_eq!(rows[2]["outcome"], "completed");
+    assert_eq!(rows[2]["reasoning_effort"], "low");
+    assert_eq!(rows[2]["usage"]["input_total"], 12);
+
+    socket.close(None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        read_jsonl(&path).len(),
+        3,
+        "completed oversized stream_id turn must be popped cleanly without leaking"
+    );
+}
+
+#[tokio::test]
+async fn websocket_rejects_oversized_message_frame() {
+    use axum::extract::WebSocketUpgrade;
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let upstream_received = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let upstream_flag = Arc::clone(&upstream_received);
+    let app = Router::new().route(
+        "/backend/responses",
+        any(move |ws: WebSocketUpgrade| {
+            let flag = Arc::clone(&upstream_flag);
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(msg)) = socket.recv().await {
+                        if matches!(msg, axum::extract::ws::Message::Text(_)) {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                })
+            }
+        }),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = websocket_gateway(app, dir.path()).await;
+    let (mut socket, _) = tokio_tungstenite::connect_async(websocket_request(&url))
+        .await
+        .unwrap();
+
+    // Exceeds the 4 MiB gateway WebSocket message/frame cap.
+    let oversized_payload = "x".repeat(5 * 1024 * 1024);
+    let _ = socket.send(Message::Text(oversized_payload)).await;
+
+    let terminated = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match socket.next().await {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return true,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        terminated,
+        "gateway must reject and terminate connection on oversized WebSocket frame"
+    );
+    assert!(
+        !upstream_received.load(std::sync::atomic::Ordering::SeqCst),
+        "oversized WebSocket frame must never reach upstream"
+    );
+}
+
+#[tokio::test]
 #[ignore = "requires a signed-in Codex CLI and consumes real upstream tokens"]
 async fn real_codex_websocket() {
     let dir = tempfile::tempdir().unwrap();

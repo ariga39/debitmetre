@@ -1,10 +1,44 @@
 use super::*;
 use futures_util::SinkExt;
 use hyper_util::rt::TokioIo;
+use std::borrow::Cow;
 use tokio_tungstenite::{
-    tungstenite::{handshake::server::create_response_with_body, protocol::Role},
+    tungstenite::{
+        handshake::server::create_response_with_body,
+        protocol::{frame::coding::CloseCode, CloseFrame, Role, WebSocketConfig},
+        Message,
+    },
     WebSocketStream,
 };
+
+/// Explicit WebSocket message and frame bounds for both proxy legs, replacing
+/// `tungstenite`'s 64 MiB default while accommodating normal Codex payloads.
+const MAX_WS_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
+const MAX_WS_FRAME_SIZE: usize = 4 * 1024 * 1024;
+
+/// Maximum number of in-flight `response.create` turns queued on a single
+/// WebSocket connection across all stream keys.
+const MAX_PENDING_TURNS: usize = 64;
+
+/// Maximum byte length retained for `stream_id` and `reasoning.effort` metadata
+/// strings extracted from client WebSocket frames.
+const MAX_STREAM_ID_BYTES: usize = 128;
+const MAX_EFFORT_BYTES: usize = 64;
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum StreamKey {
+    Absent,
+    Id(String),
+    Oversized,
+}
+
+fn websocket_config() -> WebSocketConfig {
+    WebSocketConfig {
+        max_message_size: Some(MAX_WS_MESSAGE_SIZE),
+        max_frame_size: Some(MAX_WS_FRAME_SIZE),
+        ..WebSocketConfig::default()
+    }
+}
 
 struct Turn {
     effort: Option<String>,
@@ -94,9 +128,11 @@ pub(super) async fn upgrade(
     let client = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
         let Ok(client) = client.await else { return };
+        let config = websocket_config();
         let mut client =
-            WebSocketStream::from_raw_socket(TokioIo::new(client), Role::Server, None).await;
-        let mut server = WebSocketStream::from_raw_socket(server, Role::Client, None).await;
+            WebSocketStream::from_raw_socket(TokioIo::new(client), Role::Server, Some(config))
+                .await;
+        let mut server = WebSocketStream::from_raw_socket(server, Role::Client, Some(config)).await;
         let finish = |turn: Turn, outcome| {
             record_audit(
                 &audit,
@@ -110,17 +146,35 @@ pub(super) async fn upgrade(
                 turn.effort,
             )
         };
-        let mut pending = BTreeMap::<Option<String>, std::collections::VecDeque<Turn>>::new();
+        let mut pending = BTreeMap::<StreamKey, std::collections::VecDeque<Turn>>::new();
+        let mut pending_count: usize = 0;
         let disconnected = loop {
             tokio::select! {
                 msg = client.next() => {
                     let Some(Ok(msg)) = msg else {break Outcome::ClientCancelled};
                     if let Some(event) = event_json(&msg) {
                         if event["type"] == "response.create" {
+                            if pending_count >= MAX_PENDING_TURNS {
+                                tracing::warn!(
+                                    limit = MAX_PENDING_TURNS,
+                                    "closing WebSocket: pending turn limit exceeded"
+                                );
+                                let _ = client
+                                    .send(Message::Close(Some(CloseFrame {
+                                        code: CloseCode::Policy,
+                                        reason: Cow::Borrowed("too many pending turns"),
+                                    })))
+                                    .await;
+                                let _ = client.flush().await;
+                                let _ = server.send(Message::Close(None)).await;
+                                let _ = server.flush().await;
+                                break Outcome::ClientCancelled;
+                            }
                             pending.entry(stream_id(&event)).or_default().push_back(Turn {
-                                effort: event["reasoning"]["effort"].as_str().map(str::to_owned),
+                                effort: reasoning_effort(&event),
                                 parser: StreamUsageParser::new(model.clone(), std::mem::take(&mut quota)),
                             });
+                            pending_count += 1;
                         }
                     }
                     let close = msg.is_close();
@@ -136,7 +190,10 @@ pub(super) async fn upgrade(
                         let id = stream_id(&event);
                         if let Some(queue) = pending.get_mut(&id) {
                             if let Some(outcome) = queue.front_mut().and_then(|turn| turn.parser.websocket_event(&event)) {
-                                finish(queue.pop_front().unwrap(),outcome);
+                                if let Some(turn) = queue.pop_front() {
+                                    pending_count = pending_count.saturating_sub(1);
+                                    finish(turn, outcome);
+                                }
                                 if queue.is_empty() { pending.remove(&id); }
                             }
                         }
@@ -158,13 +215,24 @@ pub(super) async fn upgrade(
     response
 }
 
-fn event_json(msg: &tokio_tungstenite::tungstenite::Message) -> Option<serde_json::Value> {
+fn event_json(msg: &Message) -> Option<serde_json::Value> {
     if !msg.is_text() && !msg.is_binary() {
         return None;
     }
     serde_json::from_str(msg.to_text().ok()?).ok()
 }
 
-fn stream_id(event: &serde_json::Value) -> Option<String> {
-    event["stream_id"].as_str().map(str::to_owned)
+fn stream_id(event: &serde_json::Value) -> StreamKey {
+    match event["stream_id"].as_str() {
+        None => StreamKey::Absent,
+        Some(id) if id.len() <= MAX_STREAM_ID_BYTES => StreamKey::Id(id.to_owned()),
+        Some(_) => StreamKey::Oversized,
+    }
+}
+
+fn reasoning_effort(event: &serde_json::Value) -> Option<String> {
+    event["reasoning"]["effort"]
+        .as_str()
+        .filter(|effort| effort.len() <= MAX_EFFORT_BYTES)
+        .map(str::to_owned)
 }
